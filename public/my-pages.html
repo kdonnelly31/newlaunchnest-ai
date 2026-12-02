@@ -489,7 +489,7 @@
     // could type a change into a product_details field (its label/value
     // items would otherwise pass the same string-field checks below), save,
     // and see no error, but the edit would never actually apply.
-    const NON_EDITABLE_SECTION_TYPES = ['price_line', 'shopper_facts', 'faq', 'product_details', 'buy_link', 'who_makes_it', 'ways_to_pay', 'full_description'];
+    const NON_EDITABLE_SECTION_TYPES = ['price_line', 'shopper_facts', 'faq', 'product_details', 'buy_link', 'who_makes_it', 'ways_to_pay'];
 
     function renderEditPanel(row) {
       const sectionsHtml = row.content.pagePlan.sections.map((section, i) => {
