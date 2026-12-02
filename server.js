@@ -497,7 +497,7 @@ function moneyToDecimal(money) {
 // rate-limited or momentarily-down Etsy API just falls back to the stored
 // snapshot instead of breaking the page for a real shopper.
 async function refreshListingAvailability(listing, storedPrice) {
-  const unchanged = { listing: { ...listing, availability: { isAvailable: true, reason: null } }, price: storedPrice, originalPrice: null };
+  const unchanged = { listing: { ...listing, availability: { isAvailable: true, reason: null } }, price: storedPrice, originalPrice: null, saleEndsAt: null };
   if (!listing?.listing_id) return unchanged;
 
   try {
@@ -524,6 +524,7 @@ async function refreshListingAvailability(listing, storedPrice) {
       // Only set when there's an active sale, so the template can show it
       // struck through next to the sale price -- null the rest of the time.
       originalPrice: onSale ? regularPrice : null,
+      saleEndsAt: onSale ? buyerPrice.discount_end_epoch ?? null : null,
     };
   } catch (err) {
     // A 404 specifically means the listing is gone entirely (deleted) --
@@ -531,7 +532,7 @@ async function refreshListingAvailability(listing, storedPrice) {
     // outage) is transient, so it falls back to the stored snapshot rather
     // than telling a shopper an available listing is gone.
     if (String(err.message).startsWith('Etsy API 404')) {
-      return { listing: { ...listing, availability: { isAvailable: false, reason: 'deactivated' } }, price: storedPrice, originalPrice: null };
+      return { listing: { ...listing, availability: { isAvailable: false, reason: 'deactivated' } }, price: storedPrice, originalPrice: null, saleEndsAt: null };
     }
     console.error('Live availability check failed, using stored snapshot:', err.message);
     return unchanged;
@@ -1619,7 +1620,10 @@ app.post('/api/landing-pages', requireApproved, async (req, res) => {
       const originalPrice = buyerPrice?.has_discount && buyerPrice.discounted_price && listing.price
         ? moneyToDecimal(listing.price)
         : null;
-      return { price, originalPrice };
+      // Only meaningful alongside an actual discount -- buildPriceLineFact
+      // ignores this unless originalPrice is also set.
+      const saleEndsAt = buyerPrice?.has_discount ? buyerPrice.discount_end_epoch ?? null : null;
+      return { price, originalPrice, saleEndsAt };
     });
 
     // Shipping/returns/variation facts -- each independently best-effort,
@@ -1761,7 +1765,7 @@ app.get('/p/:id', async (req, res) => {
       return res.status(404).send(renderNotFoundPage());
     }
 
-    const { listing, price, originalPrice } = await refreshListingAvailability(row.content.listing, row.content.price);
+    const { listing, price, originalPrice, saleEndsAt } = await refreshListingAvailability(row.content.listing, row.content.price);
 
     // price_line and buy_link are baked into the stored pagePlan at
     // creation time, but price and availability are the two things
@@ -1773,7 +1777,7 @@ app.get('/p/:id', async (req, res) => {
     // FAQ) stays the frozen snapshot, same as the rest of row.content.listing.
     let { pagePlan } = row.content;
     if (pagePlan) {
-      const livePriceLineFact = buildPriceLineFact({ price, originalPrice, currencyCode: listing?.price?.currency_code });
+      const livePriceLineFact = buildPriceLineFact({ price, originalPrice, currencyCode: listing?.price?.currency_code, saleEndsAt });
       const liveBuyLinkFact = buildBuyLinkFact(listing);
       pagePlan = {
         ...pagePlan,
