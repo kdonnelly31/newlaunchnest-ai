@@ -1,0 +1,27 @@
+User-agent: *
+Allow: /
+
+User-agent: Googlebot
+Allow: /
+
+User-agent: Bingbot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Claude-SearchBot
+Allow: /
+
+Disallow: /api/
+Disallow: /auth/
+Disallow: /my-pages.html
+Disallow: /pinterest-pins.html
+Disallow: /admin.html
+Disallow: /admin-mto.html
+Disallow: /login.html
+
+Sitemap: https://launchnestai.com/sitemap.xml

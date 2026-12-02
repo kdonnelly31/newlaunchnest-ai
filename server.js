@@ -26,6 +26,8 @@ import { importAsset } from './lib/assetImporter.js';
 import { SOCIAL_PLATFORMS } from './lib/pageStorySchema.js';
 import { buildPriceLineFact, buildBuyLinkFact, buildAvailabilityFact } from './lib/listingFacts.js';
 import { assembleLandingPage } from './lib/landingPageAssembly.js';
+import { buildSitemapXml, buildPageUrl } from './lib/sitemap.js';
+import { notifyIndexNow } from './lib/indexNow.js';
 import { generatePinBatch } from './lib/pinCopyGenerator.js';
 import { renderPinImage } from './lib/pinImageRenderer.js';
 import { applyTextEdits } from './lib/pageTextEdits.js';
@@ -44,6 +46,16 @@ const {
   // can't come from Etsy's API. Defaults to lib/listingFacts.js's
   // DEFAULT_TIMEZONE (the seller's own confirmed timezone) if unset.
   SELLER_TIMEZONE,
+  // The canonical production domain -- used for the sitemap's <loc>/<lastmod>
+  // entries, every page's canonical tag, and Product JSON-LD's url, so all
+  // three always agree regardless of which host header a given request
+  // happened to arrive on (a Vercel preview URL, www vs. apex, etc.).
+  SITE_URL = 'https://launchnestai.com',
+  // IndexNow proves domain ownership by serving the key itself at
+  // /<key>.txt -- generated once (crypto.randomBytes(16).toString('hex')),
+  // stored here, never committed. IndexNow is simply disabled (routes
+  // 404, notifications skipped) when this isn't set.
+  INDEXNOW_KEY,
 } = process.env;
 
 if (!ETSY_API_KEY || !ETSY_SHARED_SECRET) {
@@ -683,6 +695,49 @@ app.set('trust proxy', true);
 app.use(express.json());
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 app.use(express.static(path.join(__dirname, 'public')));
+
+// Cheap in-memory cache -- a rebuild means one Supabase query across every
+// user's landing_pages, not something worth doing on every single crawler
+// hit. Resets on cold start, which is fine: a cold start already means
+// "query fresh" is cheap relative to how rarely this route is actually hit.
+let sitemapCache = { xml: null, builtAt: 0 };
+const SITEMAP_CACHE_MS = 5 * 60 * 1000;
+
+app.get('/sitemap.xml', async (req, res) => {
+  if (!supabaseAdmin) {
+    return res.status(503).type('text/plain').send('Sitemap is not configured on the server.');
+  }
+  if (sitemapCache.xml && Date.now() - sitemapCache.builtAt < SITEMAP_CACHE_MS) {
+    return res.type('application/xml').send(sitemapCache.xml);
+  }
+  try {
+    // Service-role client, deliberately -- a sitemap needs every user's
+    // published pages, not just the caller's own (there is no caller; this
+    // route is public), so the owner-only RLS select policy must be
+    // bypassed the same way GET /p/:id already does.
+    const { data: pages, error } = await supabaseAdmin
+      .from('landing_pages')
+      .select('id, indexable, canonical_url, updated_at')
+      .order('updated_at', { ascending: false });
+    if (error) throw error;
+
+    const xml = buildSitemapXml({ siteUrl: SITE_URL, homepageUpdatedAt: null, pages: pages ?? [] });
+    sitemapCache = { xml, builtAt: Date.now() };
+    res.type('application/xml').send(xml);
+  } catch (err) {
+    console.error('Sitemap generation failed:', err.message);
+    res.status(502).type('text/plain').send('Sitemap temporarily unavailable.');
+  }
+});
+
+// Proves domain ownership to IndexNow by serving the key itself at this
+// exact path -- the route simply doesn't exist (404s, same as any
+// unregistered path) when IndexNow hasn't been configured.
+if (INDEXNOW_KEY) {
+  app.get(`/${INDEXNOW_KEY}.txt`, (req, res) => {
+    res.type('text/plain').send(INDEXNOW_KEY);
+  });
+}
 
 // The anon key is safe to hand to the browser -- it's designed to be public and is
 // what Supabase's client library uses for login/signup. Access to data is enforced
@@ -1683,6 +1738,13 @@ app.post('/api/landing-pages', requireApproved, async (req, res) => {
       return res.status(500).json({ error: insertError.message });
     }
 
+    // Best-effort -- see lib/indexNow.js's own comment on why this is
+    // awaited with a short timeout rather than truly backgrounded (this is
+    // a serverless function, not a long-lived process). Never blocks a
+    // failed/slow IndexNow call from completing page creation; errors are
+    // only logged.
+    await notifyIndexNow({ key: INDEXNOW_KEY, host: new URL(SITE_URL).host, urls: [buildPageUrl(SITE_URL, row.id)] });
+
     // ?owner=1 unlocks the Back-to-My-Pages link -- see /p/:id and
     // lib/landingPageTemplate.js's renderShareBar. My Landing Pages' "View
     // page" link carries the same marker (my-pages.html), but its Copy link
@@ -1752,6 +1814,9 @@ app.patch('/api/landing-pages/:id', requireApproved, async (req, res) => {
     return res.status(500).json({ error: updateError.message });
   }
 
+  // Best-effort, same reasoning as the create route above.
+  await notifyIndexNow({ key: INDEXNOW_KEY, host: new URL(SITE_URL).host, urls: [buildPageUrl(SITE_URL, req.params.id)] });
+
   res.json({ ok: true });
 });
 
@@ -1763,7 +1828,7 @@ app.get('/p/:id', async (req, res) => {
   try {
     const { data: row, error } = await supabaseAdmin
       .from('landing_pages')
-      .select('content')
+      .select('content, indexable, canonical_url')
       .eq('id', req.params.id)
       .maybeSingle();
 
@@ -1808,6 +1873,13 @@ app.get('/p/:id', async (req, res) => {
       originalPrice,
       pagePlan,
       pageUrl: `${req.protocol}://${req.get('host')}/p/${req.params.id}`,
+      // Independent of pageUrl above (which reflects whatever host the
+      // request actually arrived on -- localhost in dev, a Vercel preview
+      // domain, etc.) -- the canonical tag and Product JSON-LD's url must
+      // always point at the one real production URL regardless of how this
+      // page is being viewed right now.
+      canonicalUrl: row.canonical_url || buildPageUrl(SITE_URL, req.params.id),
+      indexable: row.indexable,
       // See the matching comment on /api/landing-pages -- only that route
       // ever hands out a link with this marker, so seeing it here means
       // this is the seller's own tab, fresh off creating the page.
