@@ -27,6 +27,7 @@ import { SOCIAL_PLATFORMS } from './lib/pageStorySchema.js';
 import { buildPriceLineFact, buildBuyLinkFact, buildAvailabilityFact } from './lib/listingFacts.js';
 import { assembleLandingPage } from './lib/landingPageAssembly.js';
 import { buildSitemapXml, buildPageUrl } from './lib/sitemap.js';
+import { canonicalizeOlderPages } from './lib/duplicateListings.js';
 import { notifyIndexNow } from './lib/indexNow.js';
 import { generatePinBatch } from './lib/pinCopyGenerator.js';
 import { renderPinImage } from './lib/pinImageRenderer.js';
@@ -1738,6 +1739,18 @@ app.post('/api/landing-pages', requireApproved, async (req, res) => {
       return res.status(500).json({ error: insertError.message });
     }
 
+    // Best-effort: if this seller already has another page for the same
+    // Etsy listing (most often a refreshed/regenerated page), the new one
+    // becomes "primary" and every older page for that listing_id gets
+    // canonicalized to it -- see lib/duplicateListings.js. Never blocks
+    // page creation; a failure here just means the dupe cleanup is missed
+    // for this one page, not that creation fails.
+    try {
+      await canonicalizeOlderPages({ supabaseAdmin, listingId: listing.listing_id, primaryPageId: row.id, siteUrl: SITE_URL });
+    } catch (err) {
+      console.error('canonicalizeOlderPages failed:', err.message);
+    }
+
     // Best-effort -- see lib/indexNow.js's own comment on why this is
     // awaited with a short timeout rather than truly backgrounded (this is
     // a serverless function, not a long-lived process). Never blocks a
@@ -1812,6 +1825,36 @@ app.patch('/api/landing-pages/:id', requireApproved, async (req, res) => {
   if (updateError) {
     console.error(updateError);
     return res.status(500).json({ error: updateError.message });
+  }
+
+  // Best-effort, same reasoning as the create route above.
+  await notifyIndexNow({ key: INDEXNOW_KEY, host: new URL(SITE_URL).host, urls: [buildPageUrl(SITE_URL, req.params.id)] });
+
+  res.json({ ok: true });
+});
+
+// Runs as the caller, not the service role -- the "Users can delete their
+// own landing pages" RLS policy is the real ownership boundary here, same
+// as create/PATCH above. Exists as a server route (rather than my-pages.html
+// deleting directly) specifically so deletion can trigger an IndexNow ping:
+// re-submitting the URL prompts a faster re-crawl, so search engines learn
+// about the resulting 404 sooner instead of waiting out their own schedule.
+app.delete('/api/landing-pages/:id', requireApproved, async (req, res) => {
+  const supabaseAsUser = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: { persistSession: false },
+    global: { headers: { Authorization: req.headers.authorization } },
+  });
+
+  const { error, count } = await supabaseAsUser
+    .from('landing_pages')
+    .delete({ count: 'exact' })
+    .eq('id', req.params.id);
+  if (error) {
+    console.error(error);
+    return res.status(500).json({ error: error.message });
+  }
+  if (!count) {
+    return res.status(404).json({ error: 'Landing page not found.' });
   }
 
   // Best-effort, same reasoning as the create route above.

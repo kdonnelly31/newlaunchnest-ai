@@ -895,14 +895,25 @@
           deleteConfirmBtn.disabled = true;
           deleteConfirmBtn.textContent = 'Deleting…';
 
-          // RLS ("Users can delete their own landing pages") restricts this
-          // to the caller's own rows, same as the initial read above -- no
-          // server endpoint needed for a delete this simple.
-          const { error } = await supabase.from('landing_pages').delete().eq('id', pageId);
-          if (error) {
+          // Goes through the server route (rather than deleting directly
+          // via supabase-js) so the delete can trigger an IndexNow ping --
+          // see server.js's DELETE /api/landing-pages/:id.
+          const { data: { session: freshSession } } = await supabase.auth.getSession();
+          if (!freshSession) {
             deleteConfirmBtn.disabled = false;
             deleteConfirmBtn.textContent = 'Yes, delete it';
-            panel.querySelector('p').textContent = 'Could not delete this page: ' + error.message;
+            panel.querySelector('p').textContent = 'Your session expired — please log in again.';
+            return;
+          }
+          const res = await fetch(`/api/landing-pages/${pageId}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${freshSession.access_token}` },
+          });
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            deleteConfirmBtn.disabled = false;
+            deleteConfirmBtn.textContent = 'Yes, delete it';
+            panel.querySelector('p').textContent = 'Could not delete this page: ' + (data.error || res.statusText);
             return;
           }
 
