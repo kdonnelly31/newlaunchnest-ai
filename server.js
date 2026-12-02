@@ -23,8 +23,9 @@ import { renderLandingPageDocument, renderNotFoundPage, getPageTitle } from './l
 import { createMtoStore } from './lib/mtoStore.js';
 import { syncMadeToOrderReceipts } from './lib/etsySync.js';
 import { importAsset } from './lib/assetImporter.js';
-import { generatePageStory } from './lib/pageStoryGenerator.js';
 import { SOCIAL_PLATFORMS } from './lib/pageStorySchema.js';
+import { buildPriceLineFact, buildBuyLinkFact } from './lib/listingFacts.js';
+import { assembleLandingPage } from './lib/landingPageAssembly.js';
 import { generatePinBatch } from './lib/pinCopyGenerator.js';
 import { renderPinImage } from './lib/pinImageRenderer.js';
 import { applyTextEdits } from './lib/pageTextEdits.js';
@@ -412,6 +413,43 @@ async function getBuyerPrice(listingId) {
     return data.results?.[0]?.buyer_price ?? null;
   } catch (err) {
     console.error('Buyer price lookup failed, using regular price:', err.message);
+    return null;
+  }
+}
+
+// Shipping cost, return policy, and variation (size/color/etc.) details each
+// live behind their own Etsy endpoint, not as extra `includes` on the
+// listing fetch -- a listing without that data (e.g. a digital download has
+// no shipping_profile_id; many listings have no return_policy_id) means the
+// id is simply absent, which these calls treat the same as a failed
+// lookup: log it and return null, never block page creation on it. Facts
+// derived from these null results are then just omitted by
+// lib/listingFacts.js, never guessed at.
+async function getShippingProfile(shopId, shippingProfileId) {
+  if (!shopId || !shippingProfileId) return null;
+  try {
+    return await etsyFetch(`/shops/${shopId}/shipping-profiles/${shippingProfileId}`);
+  } catch (err) {
+    console.error('Shipping profile lookup failed:', err.message);
+    return null;
+  }
+}
+
+async function getReturnPolicy(shopId, returnPolicyId) {
+  if (!shopId || !returnPolicyId) return null;
+  try {
+    return await etsyFetch(`/shops/${shopId}/policies/return/${returnPolicyId}`);
+  } catch (err) {
+    console.error('Return policy lookup failed:', err.message);
+    return null;
+  }
+}
+
+async function getListingInventory(listingId) {
+  try {
+    return await etsyFetch(`/listings/${listingId}/inventory`);
+  } catch (err) {
+    console.error('Inventory lookup failed:', err.message);
     return null;
   }
 }
@@ -1521,31 +1559,45 @@ app.post('/api/landing-pages', requireApproved, async (req, res) => {
   if (!assertShopAllowed(req, res, listing.shop?.shop_name || '')) return;
 
   try {
-    const pagePlan = await generatePageStory(
-      anthropic,
-      {
-        title: listing.title,
-        description: listing.description,
-        price: listing.price,
-        currency: listing.price?.currency_code,
-        tags: listing.tags,
-        materials: listing.materials,
-        shopName: listing.shop?.shop_name,
-        images: listing.images,
-      },
-      SOCIAL_PLATFORMS,
-    );
-
-    // This stored price is just the fallback used if a later live view's
-    // Etsy call fails (see refreshListingAvailability, which always runs on
-    // an actual page view) -- still worth getting right at creation time so
-    // that fallback reflects an active sale too, not just the regular price.
-    const buyerPrice = await getBuyerPrice(listing.listing_id);
-    const price = buyerPrice?.has_discount && buyerPrice.discounted_price
-      ? moneyToDecimal(buyerPrice.discounted_price)
-      : listing.price
+    // Each of these starts its fetch immediately (a called async function
+    // runs up to its first await before returning the pending Promise), so
+    // kicking them off here -- before assembleLandingPage below, which
+    // itself immediately starts the slow AI call -- is what makes all of
+    // this run concurrently rather than the AI call waiting on Etsy or vice
+    // versa. assembleLandingPage awaits them together internally.
+    const priceInfoPromise = getBuyerPrice(listing.listing_id).then(buyerPrice => {
+      // This stored price is just the fallback used if a later live view's
+      // Etsy call fails (see refreshListingAvailability, which always runs
+      // on an actual page view) -- still worth getting right at creation
+      // time so that fallback reflects an active sale too, not just the
+      // regular price.
+      const price = buyerPrice?.has_discount && buyerPrice.discounted_price
+        ? moneyToDecimal(buyerPrice.discounted_price)
+        : listing.price
+          ? moneyToDecimal(listing.price)
+          : null;
+      const originalPrice = buyerPrice?.has_discount && buyerPrice.discounted_price && listing.price
         ? moneyToDecimal(listing.price)
         : null;
+      return { price, originalPrice };
+    });
+
+    // Shipping/returns/variation facts -- each independently best-effort,
+    // see the comment on getShippingProfile/getReturnPolicy/getListingInventory.
+    const shopId = listing.shop?.shop_id;
+    const shippingProfilePromise = getShippingProfile(shopId, listing.shipping_profile_id);
+    const returnPolicyPromise = getReturnPolicy(shopId, listing.return_policy_id);
+    const inventoryPromise = listing.has_variations ? getListingInventory(listing.listing_id) : Promise.resolve(null);
+
+    const { pagePlan, facts, price, originalPrice } = await assembleLandingPage({
+      anthropic,
+      listing,
+      shippingProfile: shippingProfilePromise,
+      returnPolicy: returnPolicyPromise,
+      inventory: inventoryPromise,
+      priceInfo: priceInfoPromise,
+      platforms: SOCIAL_PLATFORMS,
+    });
 
     // Best-effort: theme the page with a color pulled from the shop's own
     // icon/banner/listing photo. Never blocks page creation on failure --
@@ -1560,7 +1612,7 @@ app.post('/api/landing-pages', requireApproved, async (req, res) => {
       }
     }
 
-    const content = { schemaVersion: 2, listing, price, colors, pagePlan };
+    const content = { schemaVersion: 2, listing, price, colors, pagePlan, facts };
 
     // Insert as the caller, not the service role: the "Users can insert landing
     // pages within their allowance" RLS policy is the real paywall enforcement
@@ -1671,11 +1723,34 @@ app.get('/p/:id', async (req, res) => {
 
     const { listing, price, originalPrice } = await refreshListingAvailability(row.content.listing, row.content.price);
 
+    // price_line and buy_link are baked into the stored pagePlan at
+    // creation time, but price and availability are the two things
+    // refreshed live on every view (above) -- so both sections are
+    // re-derived here too, otherwise a page could keep showing a "was/now"
+    // sale line long after the sale ended, or a "Buy on Etsy" link to a
+    // listing that's since sold out or been taken down. Every other
+    // deterministic section (shipping, returns, materials, who-makes-it,
+    // FAQ) stays the frozen snapshot, same as the rest of row.content.listing.
+    let { pagePlan } = row.content;
+    if (pagePlan) {
+      const livePriceLineFact = buildPriceLineFact({ price, originalPrice, currencyCode: listing?.price?.currency_code });
+      const liveBuyLinkFact = buildBuyLinkFact(listing);
+      pagePlan = {
+        ...pagePlan,
+        sections: pagePlan.sections.map(s => {
+          if (s.type === 'price_line' && livePriceLineFact) return { ...s, priceLineFact: livePriceLineFact };
+          if (s.type === 'buy_link' && liveBuyLinkFact) return { ...s, buyLinkFact: liveBuyLinkFact };
+          return s;
+        }),
+      };
+    }
+
     res.set('Content-Type', 'text/html').send(renderLandingPageDocument({
       ...row.content,
       listing,
       price,
       originalPrice,
+      pagePlan,
       pageUrl: `${req.protocol}://${req.get('host')}/p/${req.params.id}`,
       // See the matching comment on /api/landing-pages -- only that route
       // ever hands out a link with this marker, so seeing it here means

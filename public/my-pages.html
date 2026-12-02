@@ -482,8 +482,26 @@
       value: 'Value',
     };
 
+    // Mirrors lib/pageTextEdits.js's NON_EDITABLE_TYPES: these sections are
+    // built deterministically from real listing data, not AI prose, so an
+    // edit submitted for one is silently discarded server-side. Skipping
+    // their fields here too keeps the UI honest -- without this, a buyer
+    // could type a change into a product_details field (its label/value
+    // items would otherwise pass the same string-field checks below), save,
+    // and see no error, but the edit would never actually apply.
+    const NON_EDITABLE_SECTION_TYPES = ['price_line', 'shopper_facts', 'faq', 'product_details', 'buy_link', 'who_makes_it', 'ways_to_pay'];
+
     function renderEditPanel(row) {
       const sectionsHtml = row.content.pagePlan.sections.map((section, i) => {
+        if (NON_EDITABLE_SECTION_TYPES.includes(section.type)) {
+          return `
+            <fieldset class="edit-section">
+              <legend>${escapeHtml(section.type.replace(/_/g, ' '))}</legend>
+              <p class="edit-message">Built from your listing's own details, so it isn't editable here.</p>
+            </fieldset>
+          `;
+        }
+
         const fields = [];
 
         for (const field of Object.keys(FIELD_LABELS)) {
