@@ -24,7 +24,7 @@ import { createMtoStore } from './lib/mtoStore.js';
 import { syncMadeToOrderReceipts } from './lib/etsySync.js';
 import { importAsset } from './lib/assetImporter.js';
 import { SOCIAL_PLATFORMS } from './lib/pageStorySchema.js';
-import { buildPriceLineFact, buildBuyLinkFact } from './lib/listingFacts.js';
+import { buildPriceLineFact, buildBuyLinkFact, buildAvailabilityFact } from './lib/listingFacts.js';
 import { assembleLandingPage } from './lib/landingPageAssembly.js';
 import { generatePinBatch } from './lib/pinCopyGenerator.js';
 import { renderPinImage } from './lib/pinImageRenderer.js';
@@ -39,6 +39,11 @@ const {
   ETSY_OAUTH_REDIRECT_URI = 'http://localhost:3000/auth/etsy/callback',
   PORT = 3000,
   CRON_SECRET,
+  // Etsy has no shop-timezone field at all -- this is the one piece of
+  // seller-provided config in the whole price/date-formatting pipeline that
+  // can't come from Etsy's API. Defaults to lib/listingFacts.js's
+  // DEFAULT_TIMEZONE (the seller's own confirmed timezone) if unset.
+  SELLER_TIMEZONE,
 } = process.env;
 
 if (!ETSY_API_KEY || !ETSY_SHARED_SECRET) {
@@ -1641,6 +1646,7 @@ app.post('/api/landing-pages', requireApproved, async (req, res) => {
       inventory: inventoryPromise,
       priceInfo: priceInfoPromise,
       platforms: SOCIAL_PLATFORMS,
+      ...(SELLER_TIMEZONE ? { timezone: SELLER_TIMEZONE } : {}),
     });
 
     // Best-effort: theme the page with a color pulled from the shop's own
@@ -1767,23 +1773,29 @@ app.get('/p/:id', async (req, res) => {
 
     const { listing, price, originalPrice, saleEndsAt } = await refreshListingAvailability(row.content.listing, row.content.price);
 
-    // price_line and buy_link are baked into the stored pagePlan at
-    // creation time, but price and availability are the two things
-    // refreshed live on every view (above) -- so both sections are
+    // price_line, buy_link, and availability are baked into the stored
+    // pagePlan at creation time, but price and availability are the things
+    // refreshed live on every view (above) -- so all three sections are
     // re-derived here too, otherwise a page could keep showing a "was/now"
-    // sale line long after the sale ended, or a "Buy on Etsy" link to a
-    // listing that's since sold out or been taken down. Every other
-    // deterministic section (shipping, returns, materials, who-makes-it,
-    // FAQ) stays the frozen snapshot, same as the rest of row.content.listing.
+    // sale line long after the sale ended, a "Buy on Etsy" link to a
+    // listing that's since sold out or been taken down, or an "available
+    // now" line for something no longer in stock. Every other deterministic
+    // section (shipping, returns, materials, who-makes-it, FAQ) stays the
+    // frozen snapshot, same as the rest of row.content.listing.
     let { pagePlan } = row.content;
     if (pagePlan) {
-      const livePriceLineFact = buildPriceLineFact({ price, originalPrice, currencyCode: listing?.price?.currency_code, saleEndsAt });
+      const livePriceLineFact = buildPriceLineFact({
+        price, originalPrice, currencyCode: listing?.price?.currency_code, saleEndsAt,
+        ...(SELLER_TIMEZONE ? { timezone: SELLER_TIMEZONE } : {}),
+      });
       const liveBuyLinkFact = buildBuyLinkFact(listing);
+      const liveAvailabilityFact = buildAvailabilityFact(listing);
       pagePlan = {
         ...pagePlan,
         sections: pagePlan.sections.map(s => {
           if (s.type === 'price_line' && livePriceLineFact) return { ...s, priceLineFact: livePriceLineFact };
           if (s.type === 'buy_link' && liveBuyLinkFact) return { ...s, buyLinkFact: liveBuyLinkFact };
+          if (s.type === 'availability' && liveAvailabilityFact) return { ...s, availabilityFact: liveAvailabilityFact };
           return s;
         }),
       };
