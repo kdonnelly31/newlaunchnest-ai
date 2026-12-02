@@ -267,7 +267,7 @@
               : `<span class="badge badge-declined">${p.availability.reason === 'sold_out' ? 'Sold Out' : 'Unavailable'}</span>`;
             return `
               <li style="margin-bottom:.35rem;">
-                <a href="/p/${p.id}" target="_blank" rel="noopener noreferrer">${escapeAdminHtml(p.title)}</a>
+                <a href="${escapeAdminHtml(p.path || `/p/${p.id}`)}" target="_blank" rel="noopener noreferrer">${escapeAdminHtml(p.title)}</a>
                 ${badge}
                 <span style="color:var(--muted);">created ${new Date(p.created_at).toLocaleDateString()}</span>
               </li>

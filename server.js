@@ -28,6 +28,7 @@ import { buildPriceLineFact, buildBuyLinkFact, buildAvailabilityFact } from './l
 import { assembleLandingPage } from './lib/landingPageAssembly.js';
 import { buildSitemapXml, buildPageUrl } from './lib/sitemap.js';
 import { canonicalizeOlderPages } from './lib/duplicateListings.js';
+import { buildSlug, generateShortId, buildSlugId, parseShortIdFromParam, isLegacyUuid } from './lib/slug.js';
 import { notifyIndexNow } from './lib/indexNow.js';
 import { generatePinBatch } from './lib/pinCopyGenerator.js';
 import { renderPinImage } from './lib/pinImageRenderer.js';
@@ -115,7 +116,7 @@ const PRODUCT_LISTINGS = [
 // used server-side and never sent to the browser. Three legitimate uses here:
 // admin-only routes (gated by requireAdmin), routes gated by requireApproved /
 // requireAuth (which use it to verify the caller's own token and profile), and
-// the fully public GET /p/:id, whose entire job is public serving -- it
+// the fully public GET /p/:param, whose entire job is public serving -- it
 // deliberately bypasses the owner-only select policy on landing_pages, the same
 // reasoning already used for etsy_seller_connection.
 const supabaseAdmin = SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY
@@ -715,10 +716,10 @@ app.get('/sitemap.xml', async (req, res) => {
     // Service-role client, deliberately -- a sitemap needs every user's
     // published pages, not just the caller's own (there is no caller; this
     // route is public), so the owner-only RLS select policy must be
-    // bypassed the same way GET /p/:id already does.
+    // bypassed the same way GET /p/:param already does.
     const { data: pages, error } = await supabaseAdmin
       .from('landing_pages')
-      .select('id, indexable, canonical_url, updated_at')
+      .select('id, slug, short_id, indexable, canonical_url, updated_at')
       .order('updated_at', { ascending: false });
     if (error) throw error;
 
@@ -931,13 +932,13 @@ app.post('/api/admin/profiles/:id/grant-pin-batches', requireAdmin, async (req, 
 
 // On-demand only (never run for every customer on every admin page load) --
 // checks live Etsy availability for one customer's landing pages, the same
-// check /p/:id does for a single page, run here across all of theirs at once
+// check /p/:param does for a single page, run here across all of theirs at once
 // so an admin can spot a sold-out or deactivated listing without opening
 // each page individually.
 app.get('/api/admin/profiles/:id/pages', requireAdmin, async (req, res) => {
   const { data: rows, error } = await supabaseAdmin
     .from('landing_pages')
-    .select('id, content, created_at')
+    .select('id, content, created_at, slug, short_id')
     .eq('user_id', req.params.id)
     .order('created_at', { ascending: false });
   if (error) {
@@ -951,11 +952,12 @@ app.get('/api/admin/profiles/:id/pages', requireAdmin, async (req, res) => {
       // the same check in my-pages.html) -- nothing to check availability
       // on, so report them as such instead of throwing on row.content.listing.
       if (!row.content) {
-        return { id: row.id, created_at: row.created_at, title: null, availability: null };
+        return { id: row.id, path: `/p/${row.id}`, created_at: row.created_at, title: null, availability: null };
       }
       const { listing } = await refreshListingAvailability(row.content.listing, row.content.price);
       return {
         id: row.id,
+        path: `/p/${buildSlugId(row.slug, row.short_id)}`,
         created_at: row.created_at,
         title: getPageTitle(row.content),
         availability: listing.availability,
@@ -1729,12 +1731,26 @@ app.post('/api/landing-pages', requireApproved, async (req, res) => {
       global: { headers: { Authorization: req.headers.authorization } },
     });
 
-    const { data: row, error: insertError } = await supabaseAsUser
-      .from('landing_pages')
-      .insert({ user_id: req.user.id, listing_id: listing.listing_id, content })
-      .select('id')
-      .single();
-    if (insertError) {
+    // The slug is cosmetic/SEO-only -- every lookup goes by short_id, so a
+    // slug collision between two different listings (or one stripped down
+    // to '' by buildSlug, e.g. a title that was only the word "Etsy") is
+    // harmless. short_id is the real identity and must be unique, so retry
+    // a handful of times on the rare collision (23505) rather than failing
+    // page creation over it.
+    const slug = buildSlug(listing.title);
+    let row, insertError;
+    for (let attempt = 0; attempt < 5 && !row; attempt++) {
+      const shortId = generateShortId();
+      const result = await supabaseAsUser
+        .from('landing_pages')
+        .insert({ user_id: req.user.id, listing_id: listing.listing_id, content, slug, short_id: shortId })
+        .select('id, slug, short_id')
+        .single();
+      if (!result.error) { row = result.data; break; }
+      insertError = result.error;
+      if (result.error.code !== '23505') break;
+    }
+    if (!row) {
       console.error(insertError);
       return res.status(500).json({ error: insertError.message });
     }
@@ -1746,7 +1762,10 @@ app.post('/api/landing-pages', requireApproved, async (req, res) => {
     // page creation; a failure here just means the dupe cleanup is missed
     // for this one page, not that creation fails.
     try {
-      await canonicalizeOlderPages({ supabaseAdmin, listingId: listing.listing_id, primaryPageId: row.id, siteUrl: SITE_URL });
+      await canonicalizeOlderPages({
+        supabaseAdmin, listingId: listing.listing_id, primaryPageId: row.id,
+        primarySlug: row.slug, primaryShortId: row.short_id, siteUrl: SITE_URL,
+      });
     } catch (err) {
       console.error('canonicalizeOlderPages failed:', err.message);
     }
@@ -1756,14 +1775,14 @@ app.post('/api/landing-pages', requireApproved, async (req, res) => {
     // a serverless function, not a long-lived process). Never blocks a
     // failed/slow IndexNow call from completing page creation; errors are
     // only logged.
-    await notifyIndexNow({ key: INDEXNOW_KEY, host: new URL(SITE_URL).host, urls: [buildPageUrl(SITE_URL, row.id)] });
+    await notifyIndexNow({ key: INDEXNOW_KEY, host: new URL(SITE_URL).host, urls: [buildPageUrl(SITE_URL, { slug: row.slug, shortId: row.short_id })] });
 
-    // ?owner=1 unlocks the Back-to-My-Pages link -- see /p/:id and
+    // ?owner=1 unlocks the Back-to-My-Pages link -- see /p/:param and
     // lib/landingPageTemplate.js's renderShareBar. My Landing Pages' "View
     // page" link carries the same marker (my-pages.html), but its Copy link
     // button and share URLs deliberately don't -- only a link meant for the
     // seller's own tab should ever carry it.
-    res.json({ id: row.id, url: `/p/${row.id}?owner=1` });
+    res.json({ id: row.id, url: `/p/${buildSlugId(row.slug, row.short_id)}?owner=1` });
   } catch (err) {
     console.error(err);
     if (err instanceof Anthropic.AuthenticationError) {
@@ -1797,7 +1816,7 @@ app.patch('/api/landing-pages/:id', requireApproved, async (req, res) => {
 
   const { data: row, error: fetchError } = await supabaseAsUser
     .from('landing_pages')
-    .select('content')
+    .select('content, slug, short_id')
     .eq('id', req.params.id)
     .maybeSingle();
   if (fetchError) {
@@ -1828,7 +1847,7 @@ app.patch('/api/landing-pages/:id', requireApproved, async (req, res) => {
   }
 
   // Best-effort, same reasoning as the create route above.
-  await notifyIndexNow({ key: INDEXNOW_KEY, host: new URL(SITE_URL).host, urls: [buildPageUrl(SITE_URL, req.params.id)] });
+  await notifyIndexNow({ key: INDEXNOW_KEY, host: new URL(SITE_URL).host, urls: [buildPageUrl(SITE_URL, { slug: row.slug, shortId: row.short_id })] });
 
   res.json({ ok: true });
 });
@@ -1845,38 +1864,75 @@ app.delete('/api/landing-pages/:id', requireApproved, async (req, res) => {
     global: { headers: { Authorization: req.headers.authorization } },
   });
 
-  const { error, count } = await supabaseAsUser
+  // .select() after .delete() returns the row(s) actually deleted -- needed
+  // here (rather than a plain count) because the IndexNow ping below has to
+  // know that row's slug/short_id to re-submit its real public URL.
+  const { data, error } = await supabaseAsUser
     .from('landing_pages')
-    .delete({ count: 'exact' })
-    .eq('id', req.params.id);
+    .delete()
+    .eq('id', req.params.id)
+    .select('slug, short_id');
   if (error) {
     console.error(error);
     return res.status(500).json({ error: error.message });
   }
-  if (!count) {
+  if (!data?.length) {
     return res.status(404).json({ error: 'Landing page not found.' });
   }
 
   // Best-effort, same reasoning as the create route above.
-  await notifyIndexNow({ key: INDEXNOW_KEY, host: new URL(SITE_URL).host, urls: [buildPageUrl(SITE_URL, req.params.id)] });
+  await notifyIndexNow({ key: INDEXNOW_KEY, host: new URL(SITE_URL).host, urls: [buildPageUrl(SITE_URL, { slug: data[0].slug, shortId: data[0].short_id })] });
 
   res.json({ ok: true });
 });
 
-app.get('/p/:id', async (req, res) => {
+app.get('/p/:param', async (req, res) => {
   if (!supabaseAdmin) {
     return res.status(503).send('Landing pages are not configured on the server.');
   }
 
+  const { param } = req.params;
+  const queryString = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '';
+
   try {
+    // A bookmark or backlink using the old plain-id URL format -- 301 to
+    // today's readable URL so link equity consolidates onto one format
+    // going forward, same treatment as a stale slug below.
+    if (isLegacyUuid(param)) {
+      const { data: legacyRow, error: legacyError } = await supabaseAdmin
+        .from('landing_pages')
+        .select('slug, short_id')
+        .eq('id', param)
+        .maybeSingle();
+      if (legacyError || !legacyRow) {
+        return res.status(404).send(renderNotFoundPage());
+      }
+      return res.redirect(301, `/p/${buildSlugId(legacyRow.slug, legacyRow.short_id)}${queryString}`);
+    }
+
+    const shortId = parseShortIdFromParam(param);
+    if (!shortId) {
+      return res.status(404).send(renderNotFoundPage());
+    }
+
     const { data: row, error } = await supabaseAdmin
       .from('landing_pages')
-      .select('content, indexable, canonical_url')
-      .eq('id', req.params.id)
+      .select('content, indexable, canonical_url, slug, short_id')
+      .eq('short_id', shortId)
       .maybeSingle();
 
     if (error || !row?.content) {
       return res.status(404).send(renderNotFoundPage());
+    }
+
+    // The short_id is the real identity; the slug text in front of it is
+    // only ever cosmetic. If it doesn't match what's current (an old link
+    // from before a slugging fix, a hand-edited URL, anything), 301 to the
+    // canonical spelling rather than silently serving the mismatch -- same
+    // reasoning as the legacy-uuid redirect above.
+    const canonicalSlugId = buildSlugId(row.slug, row.short_id);
+    if (param !== canonicalSlugId) {
+      return res.redirect(301, `/p/${canonicalSlugId}${queryString}`);
     }
 
     const { listing, price, originalPrice, saleEndsAt } = await refreshListingAvailability(row.content.listing, row.content.price);
@@ -1915,13 +1971,13 @@ app.get('/p/:id', async (req, res) => {
       price,
       originalPrice,
       pagePlan,
-      pageUrl: `${req.protocol}://${req.get('host')}/p/${req.params.id}`,
+      pageUrl: `${req.protocol}://${req.get('host')}/p/${canonicalSlugId}`,
       // Independent of pageUrl above (which reflects whatever host the
       // request actually arrived on -- localhost in dev, a Vercel preview
       // domain, etc.) -- the canonical tag and Product JSON-LD's url must
       // always point at the one real production URL regardless of how this
       // page is being viewed right now.
-      canonicalUrl: row.canonical_url || buildPageUrl(SITE_URL, req.params.id),
+      canonicalUrl: row.canonical_url || buildPageUrl(SITE_URL, { slug: row.slug, shortId: row.short_id }),
       indexable: row.indexable,
       // See the matching comment on /api/landing-pages -- only that route
       // ever hands out a link with this marker, so seeing it here means

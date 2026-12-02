@@ -409,13 +409,20 @@
       return null;
     }
 
+    // Mirrors lib/slug.js's buildSlugId -- short_id is the real lookup key,
+    // slug is only there to make the URL readable. Falls back to the bare
+    // database id for a row saved before Phase 2 added these columns.
+    function pagePath(row) {
+      return row.short_id ? `/p/${row.slug ? `${row.slug}-${row.short_id}` : row.short_id}` : `/p/${row.id}`;
+    }
+
     function renderSharePanel(row) {
       const normalized = normalizePageContent(row.content);
       // No sharable content (e.g. a row saved before captions existed) --
       // render nothing rather than let getSocialPost throw on a
       // null/undefined source and break rendering of every card.
       if (!normalized) return '';
-      const pageUrl = new URL(`/p/${row.id}`, window.location.origin).href;
+      const pageUrl = new URL(pagePath(row), window.location.origin).href;
       const imageUrl = normalized.shareImageUrl;
 
       const platforms = [
@@ -597,7 +604,7 @@
       const normalized = normalizePageContent(row.content);
       const title = normalized?.title || row.content.listing?.title || 'Untitled page';
       const image = normalized?.cardImageUrl || '';
-      const url = `/p/${row.id}`;
+      const url = pagePath(row);
       // Only this one link gets the ?owner=1 marker that unlocks the page's
       // Back-to-My-Pages link -- url (above) stays bare for Copy link and
       // the share panel's Pinterest/Facebook URLs, which must never carry it
@@ -798,7 +805,7 @@
       // caller's own rows -- no server endpoint needed for a read this simple.
       const { data: rows, error } = await supabase
         .from('landing_pages')
-        .select('id, created_at, content')
+        .select('id, created_at, content, slug, short_id')
         .order('created_at', { ascending: false });
 
       if (error) {
