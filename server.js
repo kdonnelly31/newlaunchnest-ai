@@ -417,6 +417,38 @@ async function getBuyerPrice(listingId) {
   }
 }
 
+// Batch analog of getBuyerPrice, for the shop listing/picker view -- without
+// this, that view (and the Pinterest Pin picker, which reuses the same
+// /api/shop/:shopName response) showed listing.price even when Etsy
+// reports an active sale, since formatListing previously had no way to
+// know about a discount at all. Chunked the same way getListingImages
+// batches listing_ids, to stay under Etsy's per-request limit.
+async function getBuyerPrices(listingIds) {
+  const buyerPriceByListingId = new Map();
+  try {
+    const chunks = [];
+    for (let i = 0; i < listingIds.length; i += PAGE_SIZE) {
+      chunks.push(listingIds.slice(i, i + PAGE_SIZE));
+    }
+
+    const pages = await mapWithConcurrency(chunks, chunk =>
+      etsyFetch(`/listings/batch?listing_ids=${chunk.join(',')}&includes=BuyerPrice&buyer_country=US`)
+    );
+
+    for (const page of pages) {
+      for (const listing of page.results) {
+        if (listing.buyer_price) buyerPriceByListingId.set(listing.listing_id, listing.buyer_price);
+      }
+    }
+  } catch (err) {
+    // Best-effort, same as singular getBuyerPrice above: a rate-limited or
+    // momentarily-down Etsy call here should fall back to everyone's
+    // regular price, not break the whole shop listing/picker view.
+    console.error('Batch buyer price lookup failed, using regular prices:', err.message);
+  }
+  return buyerPriceByListingId;
+}
+
 // Shipping cost, return policy, and variation (size/color/etc.) details each
 // live behind their own Etsy endpoint, not as extra `includes` on the
 // listing fetch -- a listing without that data (e.g. a digital download has
@@ -609,10 +641,18 @@ async function getListingImages(listingIds) {
   return imagesByListingId;
 }
 
-function formatListing(listing, imagesByListingId) {
-  const price = listing.price
+function formatListing(listing, imagesByListingId, buyerPriceByListingId) {
+  const regularPrice = listing.price
     ? (Number(listing.price.amount) / Number(listing.price.divisor)).toFixed(2)
     : null;
+
+  // Same discount check as the landing-page creation route (getBuyerPrice)
+  // -- without it, this showed the regular price even when Etsy reports an
+  // active sale on the listing.
+  const buyerPrice = buyerPriceByListingId.get(listing.listing_id);
+  const price = buyerPrice?.has_discount && buyerPrice.discounted_price
+    ? moneyToDecimal(buyerPrice.discounted_price)
+    : regularPrice;
 
   return {
     id: listing.listing_id,
@@ -2195,7 +2235,11 @@ app.get('/api/shop/:shopName', requireApproved, async (req, res) => {
     }
 
     const rawListings = await getAllActiveListings(shop.shop_id);
-    const imagesByListingId = await getListingImages(rawListings.map(l => l.listing_id));
+    const listingIds = rawListings.map(l => l.listing_id);
+    const [imagesByListingId, buyerPriceByListingId] = await Promise.all([
+      getListingImages(listingIds),
+      getBuyerPrices(listingIds),
+    ]);
 
     res.json({
       shop: {
@@ -2210,7 +2254,7 @@ app.get('/api/shop/:shopName', requireApproved, async (req, res) => {
         // an active listing, but the detailed endpoint returns none.
         etsyReportedActiveCount: shop.listing_active_count ?? 0,
       },
-      listings: rawListings.map(listing => formatListing(listing, imagesByListingId)),
+      listings: rawListings.map(listing => formatListing(listing, imagesByListingId, buyerPriceByListingId)),
     });
   } catch (err) {
     console.error(err);
