@@ -764,7 +764,7 @@ app.get('/', async (req, res, next) => {
       // canonicalUrl -- self-referencing here, since this is the primary.
       canonicalUrl: `${SITE_URL}/`,
       indexable: row.indexable,
-      showLoginLink: true,
+      isHomepage: true,
     }));
   } catch (err) {
     console.error('Homepage render failed:', err);
