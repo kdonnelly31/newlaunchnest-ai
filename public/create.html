@@ -61,16 +61,6 @@
     opacity: .6;
     cursor: not-allowed;
   }
-  .search-bar-label {
-    display: block;
-    max-width: 480px;
-    margin: -.75rem auto 1rem;
-    padding: 0 1rem;
-    font-size: .72rem;
-    text-transform: uppercase;
-    letter-spacing: .04em;
-    color: var(--muted);
-  }
   .search-bar input[readonly] {
     background: var(--border);
     color: var(--muted);
@@ -454,7 +444,6 @@
             const shopInputEl = document.getElementById('shop-input');
             if (!profile?.etsy_shop_name) {
               document.querySelector('.search-bar').style.display = 'none';
-              document.querySelector('.search-bar-label').style.display = 'none';
               document.getElementById('status').textContent =
                 "Your account isn't linked to a shop yet — contact support.";
             } else {
@@ -486,7 +475,6 @@
     <button id="search-btn">Search</button>
     <span class="change-shop-link" id="change-shop-link">Change shop</span>
   </div>
-  <label for="shop-input" class="search-bar-label">Find My Shop</label>
 
   <footer id="app-footer" style="text-align:center; padding:1.5rem; color:var(--muted); font-size:.78rem; line-height:1.6;">
     <p style="margin:0 0 .4rem;">
