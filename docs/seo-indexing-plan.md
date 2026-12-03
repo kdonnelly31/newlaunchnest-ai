@@ -1,6 +1,6 @@
 # SEO & Indexing Plan — launchnestai.com landing pages
 
-Last updated: 2026-12-02 (after Phase 2 deploy)
+Last updated: 2026-12-04 (homepage became the primary product page)
 
 Goal: every real, published landing page (`/p/...`) is discoverable and
 indexable by Google and Bing, and readable by AI assistants (ChatGPT,
@@ -38,9 +38,25 @@ crawlers.
 
 ### Main product page (current primary)
 
-https://launchnestai.com/p/landing-pages-for-sellers-promotional-items-digital-ov72nd52
+**https://launchnestai.com/** (the homepage itself).
 Etsy listing: https://www.etsy.com/listing/4569723339/ai-landing-page-marketing-template-pdf
-(Replaces the old `/p/7a2b65f4-…` and `/p/232eebf2-…` pages.)
+
+The homepage now renders this same listing's landing page content directly
+at `/` -- canonical, `og:url`, and every JSON-LD `url` (including
+Organization) all point at `https://launchnestai.com/`. This is a fixed
+assignment (`landing_pages.is_homepage`): the duplicate rule's usual
+"newest page wins" never applies to this listing -- any new page created
+for it defers to the homepage, never the other way around.
+
+`.../p/landing-pages-for-sellers-promotional-items-digital-ov72nd52`
+(the previous primary) still renders and is still reachable, but is now a
+non-primary duplicate of the homepage -- canonical → `/`, dropped from the
+sitemap. (That page itself had replaced the old `/p/7a2b65f4-…` and
+`/p/232eebf2-…` pages.)
+
+The login/create-page tool moved to `/create.html` (disallowed in
+`robots.txt`) so `/` could be real marketing content for crawlers and AI
+assistants instead of a bare login box.
 
 ## Open items for Claude Code
 

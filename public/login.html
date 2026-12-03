@@ -140,7 +140,7 @@
 
       const { data: { session } } = await supabase.auth.getSession();
       if (session) {
-        window.location.href = '/';
+        window.location.href = '/create.html';
         return;
       }
 
@@ -188,7 +188,7 @@
           return;
         }
 
-        window.location.href = '/';
+        window.location.href = '/create.html';
       });
 
       useDifferentEmail.addEventListener('click', (e) => {

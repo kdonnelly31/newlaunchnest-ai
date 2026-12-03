@@ -558,6 +558,42 @@ async function refreshListingAvailability(listing, storedPrice) {
   }
 }
 
+// Shared by GET /p/:param and GET / (the homepage, which renders whichever
+// row is flagged is_homepage -- see that route below) so the two can never
+// drift apart. price_line, buy_link, and availability are baked into the
+// stored pagePlan at creation time, but price and availability are the
+// things refreshListingAvailability above just refreshed -- so all three
+// sections are re-derived here too, otherwise a page could keep showing a
+// "was/now" sale line long after the sale ended, a "Buy on Etsy" link to a
+// listing that's since sold out or been taken down, or an "available now"
+// line for something no longer in stock. Every other deterministic section
+// (shipping, returns, materials, who-makes-it, FAQ) stays the frozen
+// snapshot, same as the rest of content.listing.
+async function buildLiveLandingPageProps(content) {
+  const { listing, price, originalPrice, saleEndsAt } = await refreshListingAvailability(content.listing, content.price);
+
+  let { pagePlan } = content;
+  if (pagePlan) {
+    const livePriceLineFact = buildPriceLineFact({
+      price, originalPrice, currencyCode: listing?.price?.currency_code, saleEndsAt,
+      ...(SELLER_TIMEZONE ? { timezone: SELLER_TIMEZONE } : {}),
+    });
+    const liveBuyLinkFact = buildBuyLinkFact(listing);
+    const liveAvailabilityFact = buildAvailabilityFact(listing);
+    pagePlan = {
+      ...pagePlan,
+      sections: pagePlan.sections.map(s => {
+        if (s.type === 'price_line' && livePriceLineFact) return { ...s, priceLineFact: livePriceLineFact };
+        if (s.type === 'buy_link' && liveBuyLinkFact) return { ...s, buyLinkFact: liveBuyLinkFact };
+        if (s.type === 'availability' && liveAvailabilityFact) return { ...s, availabilityFact: liveAvailabilityFact };
+        return s;
+      }),
+    };
+  }
+
+  return { listing, price, originalPrice, pagePlan };
+}
+
 // Runs `fn` over `items` with at most CONCURRENCY in flight at once, to stay
 // under Etsy's rate limit while still being much faster than one-at-a-time.
 async function mapWithConcurrency(items, fn) {
@@ -696,6 +732,46 @@ const app = express();
 app.set('trust proxy', true);
 app.use(express.json());
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// The one landing page that also doubles as the site's homepage -- see
+// docs/seo-indexing-plan.md for why the root domain, not a /p/... URL, is
+// the canonical home for LaunchNestAI's own marketing content. Registered
+// before express.static below so it always wins over any static file at
+// '/' (there shouldn't be one -- the login/create-page tool lives at
+// /create.html now -- but this ordering is what guarantees it regardless).
+app.get('/', async (req, res, next) => {
+  if (!supabaseAdmin) return next();
+
+  try {
+    const { data: row, error } = await supabaseAdmin
+      .from('landing_pages')
+      .select('content, indexable, slug, short_id')
+      .eq('is_homepage', true)
+      .maybeSingle();
+
+    if (error || !row?.content) return next();
+
+    const { listing, price, originalPrice, pagePlan } = await buildLiveLandingPageProps(row.content);
+
+    res.set('Content-Type', 'text/html').send(renderLandingPageDocument({
+      ...row.content,
+      listing,
+      price,
+      originalPrice,
+      pagePlan,
+      pageUrl: `${req.protocol}://${req.get('host')}/`,
+      // Always the real production root, same reasoning as /p/:param's
+      // canonicalUrl -- self-referencing here, since this is the primary.
+      canonicalUrl: `${SITE_URL}/`,
+      indexable: row.indexable,
+      showLoginLink: true,
+    }));
+  } catch (err) {
+    console.error('Homepage render failed:', err);
+    next();
+  }
+});
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 // Cheap in-memory cache -- a rebuild means one Supabase query across every
@@ -719,11 +795,12 @@ app.get('/sitemap.xml', async (req, res) => {
     // bypassed the same way GET /p/:param already does.
     const { data: pages, error } = await supabaseAdmin
       .from('landing_pages')
-      .select('id, slug, short_id, indexable, canonical_url, updated_at')
+      .select('id, slug, short_id, indexable, canonical_url, updated_at, is_homepage')
       .order('updated_at', { ascending: false });
     if (error) throw error;
 
-    const xml = buildSitemapXml({ siteUrl: SITE_URL, homepageUpdatedAt: null, pages: pages ?? [] });
+    const homepageUpdatedAt = pages?.find(p => p.is_homepage)?.updated_at ?? null;
+    const xml = buildSitemapXml({ siteUrl: SITE_URL, homepageUpdatedAt, pages: pages ?? [] });
     sitemapCache = { xml, builtAt: Date.now() };
     res.type('application/xml').send(xml);
   } catch (err) {
@@ -1935,35 +2012,7 @@ app.get('/p/:param', async (req, res) => {
       return res.redirect(301, `/p/${canonicalSlugId}${queryString}`);
     }
 
-    const { listing, price, originalPrice, saleEndsAt } = await refreshListingAvailability(row.content.listing, row.content.price);
-
-    // price_line, buy_link, and availability are baked into the stored
-    // pagePlan at creation time, but price and availability are the things
-    // refreshed live on every view (above) -- so all three sections are
-    // re-derived here too, otherwise a page could keep showing a "was/now"
-    // sale line long after the sale ended, a "Buy on Etsy" link to a
-    // listing that's since sold out or been taken down, or an "available
-    // now" line for something no longer in stock. Every other deterministic
-    // section (shipping, returns, materials, who-makes-it, FAQ) stays the
-    // frozen snapshot, same as the rest of row.content.listing.
-    let { pagePlan } = row.content;
-    if (pagePlan) {
-      const livePriceLineFact = buildPriceLineFact({
-        price, originalPrice, currencyCode: listing?.price?.currency_code, saleEndsAt,
-        ...(SELLER_TIMEZONE ? { timezone: SELLER_TIMEZONE } : {}),
-      });
-      const liveBuyLinkFact = buildBuyLinkFact(listing);
-      const liveAvailabilityFact = buildAvailabilityFact(listing);
-      pagePlan = {
-        ...pagePlan,
-        sections: pagePlan.sections.map(s => {
-          if (s.type === 'price_line' && livePriceLineFact) return { ...s, priceLineFact: livePriceLineFact };
-          if (s.type === 'buy_link' && liveBuyLinkFact) return { ...s, buyLinkFact: liveBuyLinkFact };
-          if (s.type === 'availability' && liveAvailabilityFact) return { ...s, availabilityFact: liveAvailabilityFact };
-          return s;
-        }),
-      };
-    }
+    const { listing, price, originalPrice, pagePlan } = await buildLiveLandingPageProps(row.content);
 
     res.set('Content-Type', 'text/html').send(renderLandingPageDocument({
       ...row.content,
