@@ -77,6 +77,12 @@
   }
   #message.error { color: var(--error); }
   #message.success { color: #1a7a35; }
+  .first-time-note {
+    font-size: .82rem;
+    color: var(--muted);
+    line-height: 1.4;
+    margin: 0 0 1rem;
+  }
 </style>
 </head>
 <body>
@@ -87,6 +93,7 @@
     <form id="login-form">
       <label for="email">Email</label>
       <input id="email" type="email" autocomplete="email" required />
+      <p class="first-time-note">First time here? After logging in, you'll be asked for your Etsy order number to verify your purchase.</p>
 
       <button id="submit-btn" type="submit">Send Code</button>
     </form>
