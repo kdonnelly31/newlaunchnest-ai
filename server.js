@@ -730,6 +730,22 @@ const app = express();
 // proxy's internal http connection. This keeps generated URLs (like og:url)
 // correct in production.
 app.set('trust proxy', true);
+
+// Hardcoded to the one real production domain, deliberately -- not derived
+// from SITE_URL, which is also set to http://localhost:... in local dev and
+// to a random *.vercel.app preview host, neither of which should ever hit
+// this redirect. www.launchnestai.com isn't set up as a domain yet (no DNS
+// record points to it), so this branch is a no-op until that's done -- see
+// docs/seo-indexing-plan.md's "My tasks" list -- but is correct and ready
+// for when it is.
+app.use((req, res, next) => {
+  const host = req.hostname;
+  if (host === 'www.launchnestai.com' || (host === 'launchnestai.com' && req.protocol !== 'https')) {
+    return res.redirect(301, `https://launchnestai.com${req.originalUrl}`);
+  }
+  next();
+});
+
 app.use(express.json());
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -789,18 +805,25 @@ app.get('/sitemap.xml', async (req, res) => {
     return res.type('application/xml').send(sitemapCache.xml);
   }
   try {
-    // Service-role client, deliberately -- a sitemap needs every user's
-    // published pages, not just the caller's own (there is no caller; this
-    // route is public), so the owner-only RLS select policy must be
-    // bypassed the same way GET /p/:param already does.
-    const { data: pages, error } = await supabaseAdmin
+    // Service-role client -- bypasses the owner-only RLS select policy the
+    // same way GET /p/:param already does, needed here only to read the
+    // homepage row's own updated_at for its <lastmod>. No other
+    // landing_pages data belongs in the sitemap: every customer /p/ page is
+    // noindex (see GET /p/:param), and a noindex URL has no business in a
+    // sitemap at all.
+    const { data: homepageRow, error } = await supabaseAdmin
       .from('landing_pages')
-      .select('id, slug, short_id, indexable, canonical_url, updated_at, is_homepage')
-      .order('updated_at', { ascending: false });
+      .select('updated_at')
+      .eq('is_homepage', true)
+      .maybeSingle();
     if (error) throw error;
 
-    const homepageUpdatedAt = pages?.find(p => p.is_homepage)?.updated_at ?? null;
-    const xml = buildSitemapXml({ siteUrl: SITE_URL, homepageUpdatedAt, pages: pages ?? [] });
+    // LaunchNestAI's own public pages, fixed by hand -- add future ones
+    // here (examples, guides, FAQ, pricing) as they're actually built.
+    const pages = [
+      { path: '/', lastmod: homepageRow?.updated_at ?? null },
+    ];
+    const xml = buildSitemapXml({ siteUrl: SITE_URL, pages });
     sitemapCache = { xml, builtAt: Date.now() };
     res.type('application/xml').send(xml);
   } catch (err) {
@@ -1893,7 +1916,7 @@ app.patch('/api/landing-pages/:id', requireApproved, async (req, res) => {
 
   const { data: row, error: fetchError } = await supabaseAsUser
     .from('landing_pages')
-    .select('content, slug, short_id')
+    .select('content, slug, short_id, is_homepage')
     .eq('id', req.params.id)
     .maybeSingle();
   if (fetchError) {
@@ -1923,8 +1946,14 @@ app.patch('/api/landing-pages/:id', requireApproved, async (req, res) => {
     return res.status(500).json({ error: updateError.message });
   }
 
-  // Best-effort, same reasoning as the create route above.
-  await notifyIndexNow({ key: INDEXNOW_KEY, host: new URL(SITE_URL).host, urls: [buildPageUrl(SITE_URL, { slug: row.slug, shortId: row.short_id })] });
+  // Best-effort, same reasoning as the create route above. If this is the
+  // homepage row, the URL search engines actually have indexed is the
+  // bare domain root, not this row's own /p/... URL -- see GET / and
+  // docs/seo-indexing-plan.md.
+  await notifyIndexNow({
+    key: INDEXNOW_KEY, host: new URL(SITE_URL).host,
+    urls: [row.is_homepage ? `${SITE_URL}/` : buildPageUrl(SITE_URL, { slug: row.slug, shortId: row.short_id })],
+  });
 
   res.json({ ok: true });
 });
@@ -1948,7 +1977,7 @@ app.delete('/api/landing-pages/:id', requireApproved, async (req, res) => {
     .from('landing_pages')
     .delete()
     .eq('id', req.params.id)
-    .select('slug, short_id');
+    .select('slug, short_id, is_homepage');
   if (error) {
     console.error(error);
     return res.status(500).json({ error: error.message });
@@ -1958,7 +1987,10 @@ app.delete('/api/landing-pages/:id', requireApproved, async (req, res) => {
   }
 
   // Best-effort, same reasoning as the create route above.
-  await notifyIndexNow({ key: INDEXNOW_KEY, host: new URL(SITE_URL).host, urls: [buildPageUrl(SITE_URL, { slug: data[0].slug, shortId: data[0].short_id })] });
+  await notifyIndexNow({
+    key: INDEXNOW_KEY, host: new URL(SITE_URL).host,
+    urls: [data[0].is_homepage ? `${SITE_URL}/` : buildPageUrl(SITE_URL, { slug: data[0].slug, shortId: data[0].short_id })],
+  });
 
   res.json({ ok: true });
 });
@@ -1994,7 +2026,7 @@ app.get('/p/:param', async (req, res) => {
 
     const { data: row, error } = await supabaseAdmin
       .from('landing_pages')
-      .select('content, indexable, canonical_url, slug, short_id')
+      .select('content, canonical_url, slug, short_id')
       .eq('short_id', shortId)
       .maybeSingle();
 
@@ -2027,7 +2059,15 @@ app.get('/p/:param', async (req, res) => {
       // always point at the one real production URL regardless of how this
       // page is being viewed right now.
       canonicalUrl: row.canonical_url || buildPageUrl(SITE_URL, { slug: row.slug, shortId: row.short_id }),
-      indexable: row.indexable,
+      // Every customer /p/ page is noindex, full stop -- LaunchNestAI's own
+      // marketing content lives at the homepage now (GET /), and a large
+      // number of near-identical auto-generated per-listing pages indexed
+      // under this one domain is exactly the kind of thin/doorway content
+      // pattern that risks dragging down the whole domain's standing with
+      // Google. "follow" (not "nofollow") on the tag itself, not a code
+      // param here, is what lets crawlers still follow the Buy-on-Etsy
+      // links off this page even though the page itself won't be indexed.
+      indexable: false,
       // See the matching comment on /api/landing-pages -- only that route
       // ever hands out a link with this marker, so seeing it here means
       // this is the seller's own tab, fresh off creating the page.

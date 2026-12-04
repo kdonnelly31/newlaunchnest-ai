@@ -16,6 +16,7 @@ Allow: /
 User-agent: Claude-SearchBot
 Allow: /
 
+User-agent: *
 Disallow: /api/
 Disallow: /auth/
 Disallow: /my-pages.html

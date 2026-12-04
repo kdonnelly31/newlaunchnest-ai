@@ -1,158 +1,180 @@
-# SEO & Indexing Plan — launchnestai.com landing pages
+# SEO & Indexing Plan — launchnestai.com
 
-Last updated: 2026-12-04 (homepage became the primary product page)
+Last updated: 2026-12-03 (customer /p/ pages switched to noindex)
 
-Goal: every real, published landing page (`/p/...`) is discoverable and
-indexable by Google and Bing, and readable by AI assistants (ChatGPT,
-Gemini, Perplexity, Claude), which rely on those indexes and their own
-crawlers.
+Goal: the LaunchNestAI marketing site (the homepage, and any future pages
+about LaunchNestAI itself) is fully discoverable and indexable by Google,
+Bing, and AI assistants (ChatGPT, Perplexity, Copilot, Claude). Customer
+landing pages under `/p/` are explicitly **not** indexed — see "Why
+customer pages are noindex" below.
 
 ## Rules for Claude Code working on this
 
 - Show a plan before changing code. Don't commit or deploy without asking.
-- Landing page text, prices, sale date and Q&A must be in the
-  server-rendered HTML. AI crawlers don't run JavaScript.
+- Page text, prices, sale date and Q&A must be in the server-rendered
+  HTML. AI crawlers don't run JavaScript.
 - After any change, give curl commands to verify it on production.
 
-## Status
+## Why customer pages are noindex
 
-### Done and verified on production
+Every `/p/` page is a real, legitimate page for the seller who owns it —
+but hundreds of them, auto-generated from near-identical inputs and
+indexed under one domain, is exactly the kind of thin/doorway-content
+pattern that risks dragging down the whole domain's standing with Google.
+Decision: only LaunchNestAI's own marketing pages compete for search
+visibility. Customer pages still render fully, still carry full Product/
+Offer/FAQPage JSON-LD and real alt text (useful to an AI assistant that
+fetches the page directly, or to the seller sharing the link), they're
+just excluded from the index and the sitemap.
 
-- `robots.txt` is live (allows all crawlers, points to the sitemap).
-- `sitemap.xml` is live: https://launchnestai.com/sitemap.xml
-  Currently 7 URLs (homepage + 6 landing pages). No UUID URLs, no
-  non-primary duplicates, no "etsy" in any path.
-- Google Search Console: Domain property `launchnestai.com` verified by
-  DNS TXT record at GoDaddy (nameservers ns55/ns56.domaincontrol.com).
-  Never remove that TXT record. DNS is managed at GoDaddy, not Vercel.
-- Readable URLs: `/p/{name-slug}-{8-char generated code}`, e.g.
-  `/p/landing-pages-for-sellers-promotional-items-digital-ov72nd52`. Old
-  `/p/{full-uuid}` URLs redirect to the new URL.
+## Status: done and verified on production
+
+**Homepage (the only indexable page)**
+- `https://launchnestai.com/` renders LaunchNestAI's own listing content
+  directly at the root — see "Main product page" below.
+- `<title>`: "Turn Your Etsy Listing Into a Landing Page | LaunchNestAI"
+  (the ` | LaunchNestAI` suffix is homepage-only — a customer page's title
+  is about their product, not LaunchNestAI, and is never branded this way).
+- Self-referencing canonical, `og:*` tags, and Twitter Card tags
+  (`summary_large_image`) — Twitter Card tags are homepage-only.
+- JSON-LD: Organization (`name`, `url`, `sameAs` → the LaunchNestAI Etsy
+  shop, `logo` — logo is homepage-only, since a customer page's own shop
+  icon is that seller's, not LaunchNestAI's), Product + Offer (real price/
+  currency/availability, `offers.url` → the real Etsy listing), FAQPage
+  built from the real Q&A section. No invented ratings or reviews.
+- `robots.txt`'s `Disallow` rules now belong to their own `User-agent: *`
+  group (previously orphaned, belonging to no group).
+- `www.launchnestai.com` and `http://launchnestai.com` 301 to
+  `https://launchnestai.com` — hardcoded to the real domain, so this
+  never fires in local dev or a Vercel preview. www itself isn't set up
+  as a domain yet (NXDOMAIN) — see "My tasks" below — so that half is
+  inert until then, but ready.
+
+**Customer pages (`/p/`)**
+- Every `/p/` page always renders `<meta name="robots" content="noindex,
+  follow">`, regardless of that row's stored `indexable` value or
+  duplicate status. "follow" (not "nofollow") so a crawler that does fetch
+  the page can still follow its Buy-on-Etsy link.
+- `sitemap.xml` lists only LaunchNestAI's own fixed pages (the homepage
+  today) — never a `/p/` URL, full stop, independent of indexable/
+  canonical_url.
+- Readable URLs: `/p/{name-slug}-{8-char generated code}` (the 8-char
+  suffix is a generated, stable, unique code, not the first 8 chars of a
+  UUID). Old `/p/{full-uuid}` URLs 301 to the current readable URL; a
+  stale slug with a valid code also 301s to the canonical spelling.
 - Duplicate rule: pages for the same Etsy listing → newest is primary
-  (self-canonical, in sitemap); older ones canonical → primary, out of
-  sitemap, still viewable.
-- Sale end date fixed (shows December 31, 2026, matching Etsy) in the
-  "Regularly / Price" line and the Q&A answer.
-- "Instant digital download — available now." line and a Q&A entry for it.
-- Etsy trademark disclaimer in every landing page footer.
+  (self-canonical); older ones canonical → primary. This no longer
+  affects the sitemap (nothing from `/p/` is ever in it either way) — it
+  exists so a crawler that follows a link to an older page anyway credits
+  the primary instead of treating each as separate content.
+- Descriptive alt text on every image (hero, story, lifestyle items,
+  final-CTA image, shop icon, gallery) — enforced by a test that fails if
+  any image on a rendered page has an empty `alt=""`.
+- Sale end date shown in the price line and Q&A answer (not the hero
+  badge's own wording choice — see git history), timezone-correct, hidden
+  once the sale actually ends.
+- "Instant digital download — available now." line + matching Q&A entry.
+- Etsy trademark disclaimer in every page's footer.
+- `Offer.url` in every page's Product JSON-LD is the real Etsy listing
+  URL (`listing.url`), never this page's own canonical — schema.org's
+  Offer.url is where the item can actually be bought, which is always
+  Etsy, never launchnestai.com itself.
 
-### Main product page (current primary)
+## Main product page (the homepage)
 
-**https://launchnestai.com/** (the homepage itself).
+**https://launchnestai.com/**
 Etsy listing: https://www.etsy.com/listing/4569723339/ai-landing-page-marketing-template-pdf
 
-The homepage now renders this same listing's landing page content directly
-at `/` -- canonical, `og:url`, and every JSON-LD `url` (including
-Organization) all point at `https://launchnestai.com/`. This is a fixed
-assignment (`landing_pages.is_homepage`): the duplicate rule's usual
-"newest page wins" never applies to this listing -- any new page created
-for it defers to the homepage, never the other way around.
+The homepage renders this listing's content directly at `/` — canonical,
+`og:url`, and every JSON-LD `url` point at `https://launchnestai.com/`.
+This is a fixed assignment (`landing_pages.is_homepage`, enforced unique
+at the database level): the duplicate rule's "newest page wins" never
+applies to this listing — any new page created for it defers to the
+homepage, never the other way around.
 
-`.../p/landing-pages-for-sellers-promotional-items-digital-ov72nd52`
-(the previous primary) still renders and is still reachable, but is now a
-non-primary duplicate of the homepage -- canonical → `/`, dropped from the
-sitemap. (That page itself had replaced the old `/p/7a2b65f4-…` and
-`/p/232eebf2-…` pages.)
+This same row is also still reachable at its own `/p/...` URL (whichever
+short_id is currently assigned) for old bookmarks/backlinks — that URL
+renders fine but is both noindex (same as every `/p/` page) and canonical
+→ `/`, so it carries no separate search presence of its own.
 
-The login/create-page tool moved to `/create.html` (disallowed in
-`robots.txt`) so `/` could be real marketing content for crawlers and AI
-assistants instead of a bare login box.
-
-## Open items for Claude Code
-
-- Sitemap audit. The sitemap went from ~70 URLs to 6 landing pages.
-  Produce a table of every published page NOT in the sitemap: title, Etsy
-  listing ID, created date, and reason excluded (test/noindex, or
-  duplicate → which primary). Confirm the duplicate rule matches on Etsy
-  listing ID, not shop or title. No real customer page for a distinct
-  product should be excluded.
-- `og:url` / JSON-LD `url` on non-primary pages must match the canonical
-  (primary) URL. Currently `…-3gxx6m92` has canonical → `…-ov72nd52` but
-  `og:url` → itself.
-- Hero price badge must also show the sale end date (e.g. "Sale ends
-  Dec 31"). It currently shows only "$20.00 / $15.00 USD".
-- `lastmod` must change only when a page's content actually changes (not
-  on migrations or bulk jobs). The 5 customer pages all share
-  `2026-12-02T21:09:25` from the migration. That's acceptable once; don't
-  repeat it.
-- Confirm JSON-LD is present on landing pages (not verifiable from the
-  outside yet). See "Required on every landing page".
-- Readable-URL detail: the 8-char suffix is a generated, stable, unique
-  code (not the first 8 chars of the UUID). Keep it stable forever; the
-  page is looked up by this code, and a stale name part should 301 to the
-  current URL.
+The login/create-page tool lives at `/create.html` (disallowed in
+`robots.txt`) so `/` is free to be real marketing content.
 
 ## Decisions (follow these)
 
+- **Only the homepage is indexable.** Every `/p/` page is `noindex,
+  follow`, unconditionally, regardless of indexable/canonical_url/content
+  quality. This is a deliberate reversal of the original "every real page
+  should be indexable" stance — see "Why customer pages are noindex."
 - One primary page per Etsy listing (matched by Etsy listing ID). The
-  newest page is primary. Pages for different products are each their
-  own primary (self-canonical).
-- Only real pages are indexable. Drafts, tests and duplicates get
-  `indexable = false`, `<meta name="robots" content="noindex">` (or a
-  canonical to the primary for duplicates), and stay out of the sitemap.
+  newest page is primary, except the homepage's listing, which is
+  permanently primary. Pages for different products are each their own
+  primary (self-canonical).
 - URL format `/p/{name-slug}-{code}`: lowercase, hyphens, ~50-char slug,
-  no filler or emoji. Never include "etsy" (any case) in a slug. Etsy's
+  no filler or emoji. Never include "etsy" (any case) in a slug — Etsy's
   trademark policy bans "Etsy" in domain names and discourages implying
   affiliation. "For Etsy sellers" in page copy is fine.
 - Etsy disclaimer in every footer: "Etsy is a trademark of Etsy, Inc.
   This page is not created or endorsed by Etsy, Inc."
 - Canonical domain is `launchnestai.com` (no www).
 
-## Required on every landing page
+## Required on every page (indexable or not)
 
 - `<title>`, `<meta name="description">`, `<link rel="canonical">`, and
   `og:url` equal to the canonical.
-- JSON-LD:
-  - Product + Offer: name, image, description, price (the sale price
-    during a sale), `priceCurrency: USD`, `availability: InStock`, url
-    (Etsy listing), `priceValidUntil` (sale end date, if any).
-  - FAQPage built from the Q&A block.
-  - Organization for LaunchNestAI.
-- Sale end date shown in all three price spots (hero badge, price line,
-  Q&A), stored and displayed as a plain calendar date or in the seller's
-  time zone (America/New_York for my shop). Hide all sale text once the
-  date passes.
-- For digital products: "Instant digital download — available now."
+- JSON-LD: Product + Offer (name, image, description, price, `USD`,
+  `availability`, `offers.url` → the real Etsy listing, `priceValidUntil`
+  when there's an active sale), FAQPage from the real Q&A, Organization
+  (name/url/sameAs always; logo only on the homepage).
+- Sale end date in the price line and Q&A (not the hero badge), timezone-
+  correct, hidden once the sale passes.
+- "Instant digital download — available now." for digital products.
 - No headings with hard-coded prices.
-- Descriptive alt text on all images.
+- Descriptive alt text on every image — no empty `alt=""` anywhere.
 
 ## IndexNow (Bing and others)
 
-- Key stored as an environment variable and served at `/<key>.txt`.
-- POST changed URLs to `https://api.indexnow.org/indexnow` on publish,
-  update (including price or sale changes) and unpublish.
-- Run in the background; log failures; never block publishing.
+- Key stored as an environment variable, served at `/<key>.txt`.
+- POSTs on create/update/delete. The URL submitted is the homepage URL
+  when the affected row is flagged `is_homepage`, otherwise that row's
+  own `/p/...` URL — never the wrong one of the two.
+- Run inline with a short timeout (no true background execution on
+  Vercel's serverless functions); best-effort, logged, never blocks the
+  request it's attached to.
 
 ## Verify (curl)
 
 ```bash
-# Old UUID URL → 301 to the readable URL
-curl -s -o /dev/null -D - "https://launchnestai.com/p/d395922c-3b48-4a5e-b3b9-94a46a3651c3" | grep -i "^HTTP\|^location"
-
-# Canonical + og:url on a non-primary page (both should be …-ov72nd52)
-curl -s "https://launchnestai.com/p/landing-pages-for-sellers-promotional-items-digital-3gxx6m92" | grep -oE '<link rel="canonical"[^>]*>|<meta property="og:url"[^>]*>'
-
-# Sale end date in raw HTML (expect 3 matches incl. the hero badge)
-curl -s "https://launchnestai.com/p/landing-pages-for-sellers-promotional-items-digital-ov72nd52" | grep -o 'Sale ends[^<]*\|through December[^<]*'
-
-# JSON-LD (look for Product, Offer, priceValidUntil, FAQPage)
-curl -s "https://launchnestai.com/p/landing-pages-for-sellers-promotional-items-digital-ov72nd52" | grep -o '<script type="application/ld+json">.*</script>' | head -c 2000
-
-# Sitemap URL count and contents
-curl -s "https://launchnestai.com/sitemap.xml" | grep -c "<loc>"
+# robots.txt and sitemap.xml
+curl -s "https://launchnestai.com/robots.txt"
 curl -s "https://launchnestai.com/sitemap.xml"
+
+# Homepage: title, canonical, OG, Twitter Card, JSON-LD
+curl -s "https://launchnestai.com/" | grep -oE '<title>[^<]*</title>|<link rel="canonical"[^>]*>|<meta property="og:[^"]*"[^>]*>|<meta name="twitter:[^"]*"[^>]*>'
+curl -s "https://launchnestai.com/" | grep -o '<script type="application/ld+json">[^<]*</script>'
+
+# Any /p/ page must be noindex, follow -- replace with a real current URL
+curl -s "https://launchnestai.com/p/<slug>-<code>" | grep -o '<meta name="robots"[^>]*>'
+
+# No image on the homepage has an empty alt
+curl -s "https://launchnestai.com/" | grep -o '<img[^>]*>' | grep -c 'alt=""' # expect 0
+
+# Old UUID URL -> 301 to the current readable URL
+curl -s -o /dev/null -D - "https://launchnestai.com/p/<old-uuid>" | grep -i "^HTTP\|^location"
 ```
 
 ## My tasks (browser, not code)
 
 - Submit https://launchnestai.com/sitemap.xml in Google Search Console
-  and Bing Webmaster Tools (full URL).
-- Request indexing for the main product page (the `…-ov72nd52` URL) in
-  Google URL Inspection and Bing URL Submission.
+  and Bing Webmaster Tools (full URL) — note it now has only 1 URL.
+- Request indexing for the homepage in Google URL Inspection and Bing
+  URL Submission.
 - Set up www.launchnestai.com (currently NXDOMAIN): add the domain in
   Vercel with a redirect to launchnestai.com, then a CNAME www →
-  Vercel's target in GoDaddy.
+  Vercel's target in GoDaddy. The code-level 301 is already in place and
+  will work the moment this exists.
 - About a week after submitting: check Search Console's Pages report and
-  Bing's URL Inspection.
+  Bing's URL Inspection — the ~70 previously-discovered `/p/` URLs should
+  start dropping out of the index over the following weeks.
 - Later: a hub page linking all products; Pinterest pins to each landing
   page; a Product Hunt launch.
