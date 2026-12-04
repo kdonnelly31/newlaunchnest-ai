@@ -1970,6 +1970,27 @@ app.delete('/api/landing-pages/:id', requireApproved, async (req, res) => {
     global: { headers: { Authorization: req.headers.authorization } },
   });
 
+  // Checked before attempting the delete at all, so this gives a clear
+  // explanation instead of surfacing the database trigger's raw error (see
+  // migration 20261204010000) -- that trigger is the real guarantee this
+  // can never happen regardless of code path, this is just the friendly
+  // message for the one path a seller can actually hit.
+  const { data: targetRow, error: lookupError } = await supabaseAsUser
+    .from('landing_pages')
+    .select('is_homepage')
+    .eq('id', req.params.id)
+    .maybeSingle();
+  if (lookupError) {
+    console.error(lookupError);
+    return res.status(500).json({ error: lookupError.message });
+  }
+  if (!targetRow) {
+    return res.status(404).json({ error: 'Landing page not found.' });
+  }
+  if (targetRow.is_homepage) {
+    return res.status(400).json({ error: 'This page is currently set as the site homepage and can\'t be deleted. Contact support if you need this changed.' });
+  }
+
   // .select() after .delete() returns the row(s) actually deleted -- needed
   // here (rather than a plain count) because the IndexNow ping below has to
   // know that row's slug/short_id to re-submit its real public URL.
