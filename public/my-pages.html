@@ -337,7 +337,7 @@
 </head>
 <body>
   <div style="position:fixed; top:1rem; right:1.25rem; display:flex; align-items:center; gap:1rem; font-size:.85rem; max-width:calc(100vw - 2.5rem); flex-wrap:wrap; justify-content:flex-end;">
-    <a class="back-link" id="back-to-shop-link" href="/index.html">← Back</a>
+    <a class="back-link" id="back-to-shop-link" href="/create.html">← Back</a>
     <a id="pinterest-pins-link" href="/pinterest-pins.html" style="display:none; color:var(--muted); text-decoration:none;">Pinterest Pins</a>
     <a id="logout-link" href="#" style="display:none; color:var(--muted); text-decoration:none;">Log out</a>
   </div>
@@ -730,7 +730,7 @@
                 awaitingPurchase = false;
                 autoStatus.className = 'success';
                 autoStatus.textContent = 'Purchase found — you have 3 more pages! Taking you back to shop search…';
-                setTimeout(() => { window.location.href = '/index.html'; }, 1200);
+                setTimeout(() => { window.location.href = '/create.html'; }, 1200);
                 return;
               }
               retriesLeft -= 1;
@@ -792,7 +792,7 @@
               }
               messageEl.className = 'success';
               messageEl.textContent = 'Purchase verified — you have 3 more pages. Taking you back to shop search…';
-              setTimeout(() => { window.location.href = '/index.html'; }, 1200);
+              setTimeout(() => { window.location.href = '/create.html'; }, 1200);
             } catch {
               messageEl.textContent = 'Something went wrong. Please try again.';
               submitBtn.disabled = false;
