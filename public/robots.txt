@@ -1,5 +1,13 @@
 User-agent: *
 Allow: /
+Disallow: /api/
+Disallow: /auth/
+Disallow: /my-pages.html
+Disallow: /pinterest-pins.html
+Disallow: /admin.html
+Disallow: /admin-mto.html
+Disallow: /login.html
+Disallow: /create.html
 
 User-agent: Googlebot
 Allow: /
@@ -15,15 +23,5 @@ Allow: /
 
 User-agent: Claude-SearchBot
 Allow: /
-
-User-agent: *
-Disallow: /api/
-Disallow: /auth/
-Disallow: /my-pages.html
-Disallow: /pinterest-pins.html
-Disallow: /admin.html
-Disallow: /admin-mto.html
-Disallow: /login.html
-Disallow: /create.html
 
 Sitemap: https://launchnestai.com/sitemap.xml
