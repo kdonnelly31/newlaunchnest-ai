@@ -1,18 +1,33 @@
 # LaunchNestAI
 
-> Turns an existing Etsy listing's photos and details into a focused,
-> shareable landing page — a marketing tool, not a replacement for Etsy
-> checkout. Every page's buy link always goes back to the seller's own
-> Etsy listing.
+> LaunchNestAI turns an Etsy seller's existing listings into professional, shareable landing pages. No design or coding skills needed.
 
-This domain's homepage (https://launchnestai.com/) is LaunchNestAI's own
-product page and the only indexable page on this domain. Customer landing
-pages are served under /p/ for their individual sellers and are
-intentionally noindex — each is a real, legitimate page for the seller who
-owns it, just not part of this domain's own search presence.
+## What it is
+- A one-time Etsy purchase ($15, regularly $20; sale ends December 31, 2026). No subscription.
+- Includes 3 landing pages, one per Etsy product, plus an instant PDF Start Guide.
+- Each page gets its own link to share on Pinterest, Instagram, Facebook or email.
+- Every page links back to the seller's Etsy listing, so checkout always happens on Etsy.
 
-## Pages
-- [Homepage](https://launchnestai.com/): what LaunchNestAI is, who it's for, pricing, FAQ.
+## How it works
+1. Buy on Etsy and download the Start Guide.
+2. Log in, verify the Etsy order and pick a listing.
+3. LaunchNestAI builds the page from the listing. The first page takes about 5 minutes.
+4. Copy the page link and share it.
 
-## Notes
-- "Etsy" is a trademark of Etsy, Inc. This site is not created or endorsed by Etsy, Inc.
+## Photos and text
+- Product photos are used exactly as they appear on the Etsy listing. They are never edited, recreated or AI-generated.
+- AI writes the page copy from the listing details. Sellers can edit the text anytime.
+
+## Who it's for
+Etsy sellers who are new, busy, or don't like writing marketing copy.
+
+## Requirements
+An Etsy shop with at least one active listing, and the Etsy order number to verify the purchase.
+
+## Made by
+Kim, an Etsy seller in Atlanta and the founder of LaunchNestAI.
+
+## Links
+- Homepage: https://launchnestai.com/
+- Buy on Etsy: https://www.etsy.com/listing/4569723339/ai-landing-page-marketing-template-pdf
+- Support: message the shop through Etsy Messages.
