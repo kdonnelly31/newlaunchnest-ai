@@ -124,6 +124,11 @@
     border: 1px solid var(--border);
     border-radius: 10px;
     padding: 1rem;
+    /* .pages-grid is a CSS grid; a grid item's default min-width is its
+       content's natural size, not 0 -- without this, a wide .actions row
+       (the homepage card's extra button especially) grows the whole card
+       past its column instead of letting the flex children below wrap. */
+    min-width: 0;
   }
   .page-card img {
     width: 72px;
@@ -135,7 +140,13 @@
   }
   .page-card .info {
     flex: 1;
-    min-width: 0;
+    /* Was min-width: 0, which let a wide .actions row (the homepage card's
+       extra "Regenerate wording for new photos" button in particular) squeeze
+       this down to almost nothing, cutting off the title and date instead of
+       wrapping the buttons. A real minimum keeps the title readable; once the
+       row genuinely can't fit both, .page-card's own flex-wrap above pushes
+       .actions onto its own line instead. */
+    min-width: 180px;
   }
   .page-card .info h3 {
     margin: 0 0 .2rem;
@@ -150,8 +161,15 @@
   }
   .page-card .actions {
     display: flex;
+    flex-wrap: wrap;
     gap: .5rem;
-    flex: 0 0 auto;
+    /* Was flex: 0 0 auto, sharing a row with .info -- on a narrow viewport
+       (or just enough buttons, like the homepage card's extra one) the
+       un-shrinkable button row squeezed .info's width down, cutting off the
+       title. Always giving this its own full-width row below the title
+       (same pattern as .share-panel/.edit-panel further down) means the
+       title's width is never affected by how many buttons a card has. */
+    flex: 1 1 100%;
   }
   .page-card .actions a,
   .page-card .actions button {
