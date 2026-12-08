@@ -515,12 +515,17 @@ function moneyToDecimal(money) {
 // simple facts worth checking fresh on every public view. Best-effort: a
 // rate-limited or momentarily-down Etsy API just falls back to the stored
 // snapshot instead of breaking the page for a real shopper.
-async function refreshListingAvailability(listing, storedPrice) {
+async function refreshListingAvailability(listing, storedPrice, { includeImages = false } = {}) {
   const unchanged = { listing: { ...listing, availability: { isAvailable: true, reason: null } }, price: storedPrice, originalPrice: null, saleEndsAt: null, images: null };
   if (!listing?.listing_id) return unchanged;
 
   try {
-    const live = await etsyFetch(`/listings/${listing.listing_id}?includes=Images`);
+    // includes=Images only when the caller actually wants live photos
+    // (today, only the homepage does) -- every /p/:param view hits this
+    // same function on every pageview, and that's by far the more common
+    // case, so it isn't worth the extra response weight for data almost
+    // every caller would just discard.
+    const live = await etsyFetch(`/listings/${listing.listing_id}${includeImages ? '?includes=Images' : ''}`);
     const isSoldOut = live.quantity === 0;
     const isAvailable = live.state === 'active' && !isSoldOut;
     const reason = isAvailable ? null : (isSoldOut ? 'sold_out' : 'deactivated');
@@ -586,8 +591,7 @@ async function refreshListingAvailability(listing, storedPrice) {
 // marketing storefront, where she deliberately swaps her Etsy photos in and
 // out for marketing purposes and expects the homepage to follow.
 async function buildLiveLandingPageProps(content, { livePhotos = false } = {}) {
-  const { listing, price, originalPrice, saleEndsAt, images: liveEtsyImages } = await refreshListingAvailability(content.listing, content.price);
-  const liveImages = livePhotos ? liveEtsyImages : null;
+  const { listing, price, originalPrice, saleEndsAt, images: liveImages } = await refreshListingAvailability(content.listing, content.price, { includeImages: livePhotos });
 
   let liveListing = listing;
   let { pagePlan } = content;
