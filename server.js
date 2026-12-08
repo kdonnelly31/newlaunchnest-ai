@@ -510,17 +510,20 @@ function moneyToDecimal(money) {
 }
 
 // A landing page's `content` is a snapshot taken at creation time -- title,
-// description, and photos deliberately stay frozen so a page doesn't shift
-// under a link someone's already shared. But price/quantity/availability are
-// simple facts worth checking fresh on every public view. Best-effort: a
+// description, and most photos deliberately stay frozen so a page doesn't
+// shift under a link someone's already shared. But price/quantity/
+// availability, and the seller's current #1 (featured) photo, are worth
+// checking fresh on every public view -- a seller who reorders their Etsy
+// photos after a page exists expects the hero shot to follow, the same way
+// they'd expect a sale or a sold-out listing to show up. Best-effort: a
 // rate-limited or momentarily-down Etsy API just falls back to the stored
 // snapshot instead of breaking the page for a real shopper.
 async function refreshListingAvailability(listing, storedPrice) {
-  const unchanged = { listing: { ...listing, availability: { isAvailable: true, reason: null } }, price: storedPrice, originalPrice: null, saleEndsAt: null };
+  const unchanged = { listing: { ...listing, availability: { isAvailable: true, reason: null } }, price: storedPrice, originalPrice: null, saleEndsAt: null, heroImage: null };
   if (!listing?.listing_id) return unchanged;
 
   try {
-    const live = await etsyFetch(`/listings/${listing.listing_id}`);
+    const live = await etsyFetch(`/listings/${listing.listing_id}?includes=Images`);
     const isSoldOut = live.quantity === 0;
     const isAvailable = live.state === 'active' && !isSoldOut;
     const reason = isAvailable ? null : (isSoldOut ? 'sold_out' : 'deactivated');
@@ -544,6 +547,11 @@ async function refreshListingAvailability(listing, storedPrice) {
       // struck through next to the sale price -- null the rest of the time.
       originalPrice: onSale ? regularPrice : null,
       saleEndsAt: onSale ? buyerPrice.discount_end_epoch ?? null : null,
+      // Whatever photo is in position #1 on Etsy right now -- null (meaning
+      // "keep the frozen snapshot's hero photo") if this listing has no
+      // photos at all, which should never happen for a real listing but
+      // isn't worth a crash over.
+      heroImage: live.images?.[0] ?? null,
     };
   } catch (err) {
     // A 404 specifically means the listing is gone entirely (deleted) --
@@ -551,7 +559,7 @@ async function refreshListingAvailability(listing, storedPrice) {
     // outage) is transient, so it falls back to the stored snapshot rather
     // than telling a shopper an available listing is gone.
     if (String(err.message).startsWith('Etsy API 404')) {
-      return { listing: { ...listing, availability: { isAvailable: false, reason: 'deactivated' } }, price: storedPrice, originalPrice: null, saleEndsAt: null };
+      return { listing: { ...listing, availability: { isAvailable: false, reason: 'deactivated' } }, price: storedPrice, originalPrice: null, saleEndsAt: null, heroImage: null };
     }
     console.error('Live availability check failed, using stored snapshot:', err.message);
     return unchanged;
@@ -561,25 +569,38 @@ async function refreshListingAvailability(listing, storedPrice) {
 // Shared by GET /p/:param and GET / (the homepage, which renders whichever
 // row is flagged is_homepage -- see that route below) so the two can never
 // drift apart. price_line, buy_link, and availability are baked into the
-// stored pagePlan at creation time, but price and availability are the
-// things refreshListingAvailability above just refreshed -- so all three
-// sections are re-derived here too, otherwise a page could keep showing a
+// stored pagePlan at creation time, but price, availability, and the hero
+// photo are the things refreshListingAvailability above just refreshed -- so
+// all four are re-derived here too, otherwise a page could keep showing a
 // "was/now" sale line long after the sale ended, a "Buy on Etsy" link to a
-// listing that's since sold out or been taken down, or an "available now"
-// line for something no longer in stock. Every other deterministic section
-// (shipping, returns, materials, who-makes-it, FAQ) stays the frozen
-// snapshot, same as the rest of content.listing.
+// listing that's since sold out or been taken down, an "available now" line
+// for something no longer in stock, or a hero photo the seller has since
+// swapped out on Etsy. Every other deterministic section (shipping, returns,
+// materials, who-makes-it, FAQ) stays the frozen snapshot, same as the rest
+// of content.listing and the rest of its photos.
 async function buildLiveLandingPageProps(content) {
-  const { listing, price, originalPrice, saleEndsAt } = await refreshListingAvailability(content.listing, content.price);
+  const { listing, price, originalPrice, saleEndsAt, heroImage } = await refreshListingAvailability(content.listing, content.price);
 
+  let liveListing = listing;
   let { pagePlan } = content;
+
+  if (heroImage) {
+    // listing.images[0] feeds the V1 template's getHeroImage() fallback and
+    // the page's og:image/twitter:image meta tags -- swapping it here, same
+    // as pagePlan.images below, so every path that can show a hero photo
+    // shows the current one. The rest of the gallery (images[1+]) stays the
+    // frozen snapshot; only the hero slot is live.
+    liveListing = { ...listing, images: [heroImage, ...(listing.images?.slice(1) ?? [])] };
+  }
+
   if (pagePlan) {
     const livePriceLineFact = buildPriceLineFact({
-      price, originalPrice, currencyCode: listing?.price?.currency_code, saleEndsAt,
+      price, originalPrice, currencyCode: liveListing?.price?.currency_code, saleEndsAt,
       ...(SELLER_TIMEZONE ? { timezone: SELLER_TIMEZONE } : {}),
     });
-    const liveBuyLinkFact = buildBuyLinkFact(listing);
-    const liveAvailabilityFact = buildAvailabilityFact(listing);
+    const liveBuyLinkFact = buildBuyLinkFact(liveListing);
+    const liveAvailabilityFact = buildAvailabilityFact(liveListing);
+    const heroSection = pagePlan.sections.find(s => s.type === 'hero');
     pagePlan = {
       ...pagePlan,
       sections: pagePlan.sections.map(s => {
@@ -588,10 +609,22 @@ async function buildLiveLandingPageProps(content) {
         if (s.type === 'availability' && liveAvailabilityFact) return { ...s, availabilityFact: liveAvailabilityFact };
         return s;
       }),
+      // The AI-written page plan may have picked a different photo as the
+      // hero (or just points at the id that was in position #1 at
+      // generation time) -- either way, whatever image id the hero section
+      // references should now resolve to the seller's current #1 Etsy
+      // photo, not whichever one was saved back when the page was made.
+      images: heroImage && heroSection
+        ? pagePlan.images.map(img => (
+          img.id === heroSection.imageId
+            ? { ...img, url: heroImage.url_fullxfull || heroImage.url_570xN, thumbnailUrl: heroImage.url_570xN || heroImage.url_fullxfull }
+            : img
+        ))
+        : pagePlan.images,
     };
   }
 
-  return { listing, price, originalPrice, pagePlan };
+  return { listing: liveListing, price, originalPrice, pagePlan };
 }
 
 // Runs `fn` over `items` with at most CONCURRENCY in flight at once, to stay
