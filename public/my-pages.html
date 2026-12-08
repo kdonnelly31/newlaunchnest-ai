@@ -159,6 +159,18 @@
     color: var(--muted);
     font-size: .8rem;
   }
+  .homepage-badge {
+    display: inline-block;
+    margin-bottom: .3rem;
+    padding: .15rem .55rem;
+    border-radius: 999px;
+    background: var(--accent);
+    color: white;
+    font-size: .7rem;
+    font-weight: 600;
+    letter-spacing: .02em;
+    text-transform: uppercase;
+  }
   .page-card .actions {
     display: flex;
     flex-wrap: wrap;
@@ -633,6 +645,7 @@
         <div class="page-card">
           ${image ? `<img src="${escapeHtml(image)}" alt="" />` : ''}
           <div class="info">
+            ${row.is_homepage ? '<span class="homepage-badge">Homepage</span>' : ''}
             <h3>${escapeHtml(title)}</h3>
             <div class="date">Created ${created}</div>
           </div>
