@@ -510,16 +510,13 @@ function moneyToDecimal(money) {
 }
 
 // A landing page's `content` is a snapshot taken at creation time -- title,
-// description, and most photos deliberately stay frozen so a page doesn't
-// shift under a link someone's already shared. But price/quantity/
-// availability, and the seller's current #1 (featured) photo, are worth
-// checking fresh on every public view -- a seller who reorders their Etsy
-// photos after a page exists expects the hero shot to follow, the same way
-// they'd expect a sale or a sold-out listing to show up. Best-effort: a
+// description, and photos deliberately stay frozen so a page doesn't shift
+// under a link someone's already shared. But price/quantity/availability are
+// simple facts worth checking fresh on every public view. Best-effort: a
 // rate-limited or momentarily-down Etsy API just falls back to the stored
 // snapshot instead of breaking the page for a real shopper.
 async function refreshListingAvailability(listing, storedPrice) {
-  const unchanged = { listing: { ...listing, availability: { isAvailable: true, reason: null } }, price: storedPrice, originalPrice: null, saleEndsAt: null, heroImage: null };
+  const unchanged = { listing: { ...listing, availability: { isAvailable: true, reason: null } }, price: storedPrice, originalPrice: null, saleEndsAt: null, images: null };
   if (!listing?.listing_id) return unchanged;
 
   try {
@@ -547,11 +544,12 @@ async function refreshListingAvailability(listing, storedPrice) {
       // struck through next to the sale price -- null the rest of the time.
       originalPrice: onSale ? regularPrice : null,
       saleEndsAt: onSale ? buyerPrice.discount_end_epoch ?? null : null,
-      // Whatever photo is in position #1 on Etsy right now -- null (meaning
-      // "keep the frozen snapshot's hero photo") if this listing has no
-      // photos at all, which should never happen for a real listing but
-      // isn't worth a crash over.
-      heroImage: live.images?.[0] ?? null,
+      // Etsy's current photos for this listing, in their current order --
+      // null (meaning "keep the frozen snapshot's photos") if the lookup
+      // below never ran or this listing somehow has none. Only consumed by
+      // buildLiveLandingPageProps when its caller opts into livePhotos (see
+      // that function's comment for who does and why).
+      images: live.images ?? null,
     };
   } catch (err) {
     // A 404 specifically means the listing is gone entirely (deleted) --
@@ -559,7 +557,7 @@ async function refreshListingAvailability(listing, storedPrice) {
     // outage) is transient, so it falls back to the stored snapshot rather
     // than telling a shopper an available listing is gone.
     if (String(err.message).startsWith('Etsy API 404')) {
-      return { listing: { ...listing, availability: { isAvailable: false, reason: 'deactivated' } }, price: storedPrice, originalPrice: null, saleEndsAt: null, heroImage: null };
+      return { listing: { ...listing, availability: { isAvailable: false, reason: 'deactivated' } }, price: storedPrice, originalPrice: null, saleEndsAt: null, images: null };
     }
     console.error('Live availability check failed, using stored snapshot:', err.message);
     return unchanged;
@@ -569,28 +567,50 @@ async function refreshListingAvailability(listing, storedPrice) {
 // Shared by GET /p/:param and GET / (the homepage, which renders whichever
 // row is flagged is_homepage -- see that route below) so the two can never
 // drift apart. price_line, buy_link, and availability are baked into the
-// stored pagePlan at creation time, but price, availability, and the hero
-// photo are the things refreshListingAvailability above just refreshed -- so
-// all four are re-derived here too, otherwise a page could keep showing a
-// "was/now" sale line long after the sale ended, a "Buy on Etsy" link to a
-// listing that's since sold out or been taken down, an "available now" line
-// for something no longer in stock, or a hero photo the seller has since
-// swapped out on Etsy. Every other deterministic section (shipping, returns,
-// materials, who-makes-it, FAQ) stays the frozen snapshot, same as the rest
-// of content.listing and the rest of its photos.
-async function buildLiveLandingPageProps(content) {
-  const { listing, price, originalPrice, saleEndsAt, heroImage } = await refreshListingAvailability(content.listing, content.price);
+// stored pagePlan at creation time, but price and availability are the
+// things refreshListingAvailability above just refreshed -- so both are
+// re-derived here too, otherwise a page could keep showing a "was/now" sale
+// line long after the sale ended, a "Buy on Etsy" link to a listing that's
+// since sold out or been taken down, or an "available now" line for
+// something no longer in stock. Every other deterministic section
+// (shipping, returns, materials, who-makes-it, FAQ) stays the frozen
+// snapshot, same as the rest of content.listing.
+//
+// livePhotos additionally swaps in Etsy's current photos wherever the
+// stored pagePlan uses one -- but only the homepage route opts into that
+// (see GET / below). An individual /p/:param page is a link a seller has
+// already shared (on social, in a buyer message, etc.) -- its photos, like
+// its copy, must stay exactly what they were when the page was made, even
+// after the seller changes photos on Etsy, or it isn't really "frozen"
+// anymore. The homepage isn't a shared link in that sense -- it's Kim's own
+// marketing storefront, where she deliberately swaps her Etsy photos in and
+// out for marketing purposes and expects the homepage to follow.
+async function buildLiveLandingPageProps(content, { livePhotos = false } = {}) {
+  const { listing, price, originalPrice, saleEndsAt, images: liveEtsyImages } = await refreshListingAvailability(content.listing, content.price);
+  const liveImages = livePhotos ? liveEtsyImages : null;
 
   let liveListing = listing;
   let { pagePlan } = content;
 
-  if (heroImage) {
-    // listing.images[0] feeds the V1 template's getHeroImage() fallback and
-    // the page's og:image/twitter:image meta tags -- swapping it here, same
-    // as pagePlan.images below, so every path that can show a hero photo
-    // shows the current one. The rest of the gallery (images[1+]) stays the
-    // frozen snapshot; only the hero slot is live.
-    liveListing = { ...listing, images: [heroImage, ...(listing.images?.slice(1) ?? [])] };
+  // Keyed the same way buildImageContentBlocks (lib/pageStoryGenerator.js)
+  // originally labeled photos for the AI -- "Image 1", "Image 2", ... in
+  // listing order -- since that's the id every pagePlan.images entry and
+  // every section's imageId actually references. Matching by this position
+  // label (not by photo content) is what lets a swapped-out photo resolve
+  // to whichever section slot was in that position, with no need to
+  // re-classify anything.
+  const liveImagesByPosition = liveImages
+    ? new Map(liveImages
+      .map((image, index) => [`Image ${index + 1}`, image.url_fullxfull || image.url_570xN ? image : null])
+      .filter(([, image]) => image))
+    : null;
+
+  if (liveImages) {
+    // listing.images feeds the V1 template's getHeroImage() fallback and the
+    // page's og:image/twitter:image meta tags -- swapping it here, same as
+    // pagePlan.images below, so every path that can show a photo shows the
+    // current ones.
+    liveListing = { ...listing, images: liveImages };
   }
 
   if (pagePlan) {
@@ -600,7 +620,6 @@ async function buildLiveLandingPageProps(content) {
     });
     const liveBuyLinkFact = buildBuyLinkFact(liveListing);
     const liveAvailabilityFact = buildAvailabilityFact(liveListing);
-    const heroSection = pagePlan.sections.find(s => s.type === 'hero');
     pagePlan = {
       ...pagePlan,
       sections: pagePlan.sections.map(s => {
@@ -609,17 +628,17 @@ async function buildLiveLandingPageProps(content) {
         if (s.type === 'availability' && liveAvailabilityFact) return { ...s, availabilityFact: liveAvailabilityFact };
         return s;
       }),
-      // The AI-written page plan may have picked a different photo as the
-      // hero (or just points at the id that was in position #1 at
-      // generation time) -- either way, whatever image id the hero section
-      // references should now resolve to the seller's current #1 Etsy
-      // photo, not whichever one was saved back when the page was made.
-      images: heroImage && heroSection
-        ? pagePlan.images.map(img => (
-          img.id === heroSection.imageId
-            ? { ...img, url: heroImage.url_fullxfull || heroImage.url_570xN, thumbnailUrl: heroImage.url_570xN || heroImage.url_fullxfull }
-            : img
-        ))
+      // Every section already references a photo by its "Image N" position
+      // id (see liveImagesByPosition above) -- if Etsy currently has a
+      // photo in that same position, show that one instead of whichever
+      // photo was saved at generation time. A position Etsy no longer has
+      // (e.g. the seller now has fewer photos) just keeps its frozen photo
+      // rather than disappearing.
+      images: liveImagesByPosition
+        ? pagePlan.images.map(img => {
+          const live = liveImagesByPosition.get(img.id);
+          return live ? { ...img, url: live.url_fullxfull || live.url_570xN, thumbnailUrl: live.url_570xN || live.url_fullxfull } : img;
+        })
         : pagePlan.images,
     };
   }
@@ -800,7 +819,11 @@ app.get('/', async (req, res, next) => {
 
     if (error || !row?.content) return next();
 
-    const { listing, price, originalPrice, pagePlan } = await buildLiveLandingPageProps(row.content);
+    // livePhotos: true -- the homepage is Kim's own marketing storefront,
+    // not a link a seller has already shared, so it's the one place that
+    // should always show whatever photos are currently on Etsy. See
+    // buildLiveLandingPageProps's comment for why /p/:param below doesn't.
+    const { listing, price, originalPrice, pagePlan } = await buildLiveLandingPageProps(row.content, { livePhotos: true });
 
     res.set('Content-Type', 'text/html').send(renderLandingPageDocument({
       ...row.content,
@@ -1916,6 +1939,129 @@ app.post('/api/landing-pages', requireApproved, async (req, res) => {
     // button and share URLs deliberately don't -- only a link meant for the
     // seller's own tab should ever carry it.
     res.json({ id: row.id, url: `/p/${buildSlugId(row.slug, row.short_id)}?owner=1` });
+  } catch (err) {
+    console.error(err);
+    if (err instanceof Anthropic.AuthenticationError) {
+      return res.status(502).json({ error: 'Invalid Anthropic API key.' });
+    }
+    if (err instanceof Anthropic.RateLimitError) {
+      return res.status(502).json({ error: 'Rate limited by Anthropic API — try again shortly.' });
+    }
+    res.status(502).json({ error: err.message });
+  }
+});
+
+// Lets Kim re-run the AI copywriter for the homepage specifically, against
+// whatever photos are on its Etsy listing right now -- the fix for the
+// mismatch buildLiveLandingPageProps's livePhotos option can't solve on its
+// own: swapping a photo changes the picture, not the words written about
+// it. Deliberately restricted to the one row flagged is_homepage -- a
+// seller's own page must stay the frozen snapshot it was at creation time,
+// words and photos both, so this never touches one. Otherwise this is just
+// POST /api/landing-pages' same generation pipeline, pointed at the
+// homepage's existing listing instead of a new one, with the result saved
+// back into that same row rather than inserting a new one.
+app.post('/api/landing-pages/:id/regenerate-photos', requireApproved, async (req, res) => {
+  if (!anthropic) {
+    return res.status(503).json({ error: 'ANTHROPIC_API_KEY is not configured on the server.' });
+  }
+  if (!supabaseAdmin) {
+    return res.status(503).json({ error: 'Landing pages are not configured on the server.' });
+  }
+
+  const supabaseAsUser = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: { persistSession: false },
+    global: { headers: { Authorization: req.headers.authorization } },
+  });
+
+  const { data: row, error: fetchError } = await supabaseAsUser
+    .from('landing_pages')
+    .select('content, is_homepage')
+    .eq('id', req.params.id)
+    .maybeSingle();
+  if (fetchError) {
+    console.error(fetchError);
+    return res.status(500).json({ error: fetchError.message });
+  }
+  if (!row) {
+    return res.status(404).json({ error: 'Landing page not found.' });
+  }
+  if (!row.is_homepage) {
+    return res.status(403).json({ error: 'Regenerating wording is only available for the homepage.' });
+  }
+  const existingListingId = row.content?.listing?.listing_id;
+  if (!existingListingId) {
+    return res.status(422).json({ error: 'This page has no listing to regenerate from.' });
+  }
+
+  let listing;
+  try {
+    listing = await etsyFetch(`/listings/${existingListingId}?includes=Images,Shop`);
+  } catch (err) {
+    console.error(err);
+    return res.status(502).json({ error: err.message });
+  }
+
+  try {
+    // Same concurrent-fetch shape as POST /api/landing-pages above -- see
+    // that route's comment for why these are kicked off before the AI call
+    // rather than awaited first.
+    const priceInfoPromise = getBuyerPrice(listing.listing_id).then(buyerPrice => {
+      const price = buyerPrice?.has_discount && buyerPrice.discounted_price
+        ? moneyToDecimal(buyerPrice.discounted_price)
+        : listing.price
+          ? moneyToDecimal(listing.price)
+          : null;
+      const originalPrice = buyerPrice?.has_discount && buyerPrice.discounted_price && listing.price
+        ? moneyToDecimal(listing.price)
+        : null;
+      const saleEndsAt = buyerPrice?.has_discount ? buyerPrice.discount_end_epoch ?? null : null;
+      return { price, originalPrice, saleEndsAt };
+    });
+
+    const shopId = listing.shop?.shop_id;
+    const shippingProfilePromise = getShippingProfile(shopId, listing.shipping_profile_id);
+    const returnPolicyPromise = getReturnPolicy(shopId, listing.return_policy_id);
+    const inventoryPromise = listing.has_variations ? getListingInventory(listing.listing_id) : Promise.resolve(null);
+
+    const { pagePlan, facts, price } = await assembleLandingPage({
+      anthropic,
+      listing,
+      shippingProfile: shippingProfilePromise,
+      returnPolicy: returnPolicyPromise,
+      inventory: inventoryPromise,
+      priceInfo: priceInfoPromise,
+      platforms: SOCIAL_PLATFORMS,
+      ...(SELLER_TIMEZONE ? { timezone: SELLER_TIMEZONE } : {}),
+    });
+
+    // Best-effort, same as page creation -- never blocks on a bad/missing
+    // image, just keeps whichever theme color the homepage already had.
+    let colors = row.content.colors ?? null;
+    const brandImageUrl = listing.shop?.icon_url_fullxfull || listing.shop?.image_url_760x100 || listing.images?.[0]?.url_fullxfull;
+    if (brandImageUrl) {
+      try {
+        colors = await extractAccentColor(brandImageUrl);
+      } catch (err) {
+        console.error('Brand color extraction failed, keeping existing theme:', err.message);
+      }
+    }
+
+    const content = { ...row.content, listing, price, colors, pagePlan, facts };
+    const { error: updateError } = await supabaseAsUser
+      .from('landing_pages')
+      .update({ content })
+      .eq('id', req.params.id);
+    if (updateError) {
+      console.error(updateError);
+      return res.status(500).json({ error: updateError.message });
+    }
+
+    // Best-effort, same reasoning as the other mutating routes above -- the
+    // homepage's indexed URL is the bare domain root, not a /p/... URL.
+    await notifyIndexNow({ key: INDEXNOW_KEY, host: new URL(SITE_URL).host, urls: [`${SITE_URL}/`] });
+
+    res.json({ ok: true });
   } catch (err) {
     console.error(err);
     if (err instanceof Anthropic.AuthenticationError) {

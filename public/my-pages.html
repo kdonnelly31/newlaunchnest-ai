@@ -622,6 +622,7 @@
             <button type="button" class="copy-btn" data-url="${escapeHtml(url)}">Copy link</button>
             ${normalized ? '<button type="button" class="share-toggle-btn">Share</button>' : ''}
             ${row.content.pagePlan ? '<button type="button" class="edit-toggle-btn">Edit text</button>' : ''}
+            ${row.is_homepage ? `<button type="button" class="regenerate-photos-btn" data-page-id="${row.id}">Regenerate wording for new photos</button>` : ''}
             <button type="button" class="delete-toggle-btn" data-page-id="${row.id}">Delete</button>
             <a class="primary" href="${escapeHtml(viewUrl)}" target="_blank" rel="noopener noreferrer">View page →</a>
           </div>
@@ -805,7 +806,7 @@
       // caller's own rows -- no server endpoint needed for a read this simple.
       const { data: rows, error } = await supabase
         .from('landing_pages')
-        .select('id, created_at, content, slug, short_id')
+        .select('id, created_at, content, slug, short_id, is_homepage')
         .order('created_at', { ascending: false });
 
       if (error) {
@@ -878,6 +879,59 @@
         const editCancelBtn = e.target.closest('.edit-cancel-btn');
         if (editCancelBtn) {
           editCancelBtn.closest('.edit-panel').hidden = true;
+          return;
+        }
+
+        const regeneratePhotosBtn = e.target.closest('.regenerate-photos-btn');
+        if (regeneratePhotosBtn) {
+          const pageId = regeneratePhotosBtn.dataset.pageId;
+          const originalText = regeneratePhotosBtn.textContent;
+          regeneratePhotosBtn.disabled = true;
+          regeneratePhotosBtn.textContent = 'Regenerating… (10-20 seconds)';
+
+          const { data: { session: freshSession } } = await supabase.auth.getSession();
+          if (!freshSession) {
+            regeneratePhotosBtn.disabled = false;
+            regeneratePhotosBtn.textContent = originalText;
+            alert('Your session expired — please log in again.');
+            return;
+          }
+
+          try {
+            const res = await fetch(`/api/landing-pages/${pageId}/regenerate-photos`, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${freshSession.access_token}` },
+            });
+            const data = await res.json();
+            if (!res.ok) {
+              regeneratePhotosBtn.disabled = false;
+              regeneratePhotosBtn.textContent = originalText;
+              alert('Could not regenerate wording: ' + (data.error || res.statusText));
+              return;
+            }
+
+            // Pull the row's own updated content back (RLS-protected, same
+            // as the initial list load) so the card reflects the new
+            // photos/wording right away, with no full page reload needed.
+            const { data: updatedRow, error: refetchError } = await supabase
+              .from('landing_pages')
+              .select('id, created_at, content, slug, short_id, is_homepage')
+              .eq('id', pageId)
+              .single();
+            if (refetchError || !updatedRow) {
+              regeneratePhotosBtn.disabled = false;
+              regeneratePhotosBtn.textContent = 'Done — reload to see changes';
+              return;
+            }
+
+            const index = rows.findIndex(r => r.id === pageId);
+            if (index !== -1) rows[index] = updatedRow;
+            regeneratePhotosBtn.closest('.page-card').outerHTML = renderCard(updatedRow);
+          } catch (err) {
+            regeneratePhotosBtn.disabled = false;
+            regeneratePhotosBtn.textContent = originalText;
+            alert('Failed to reach the server: ' + err.message);
+          }
           return;
         }
 
