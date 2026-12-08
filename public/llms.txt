@@ -1,0 +1,18 @@
+# LaunchNestAI
+
+> Turns an existing Etsy listing's photos and details into a focused,
+> shareable landing page — a marketing tool, not a replacement for Etsy
+> checkout. Every page's buy link always goes back to the seller's own
+> Etsy listing.
+
+This domain's homepage (https://launchnestai.com/) is LaunchNestAI's own
+product page and the only indexable page on this domain. Customer landing
+pages are served under /p/ for their individual sellers and are
+intentionally noindex — each is a real, legitimate page for the seller who
+owns it, just not part of this domain's own search presence.
+
+## Pages
+- [Homepage](https://launchnestai.com/): what LaunchNestAI is, who it's for, pricing, FAQ.
+
+## Notes
+- "Etsy" is a trademark of Etsy, Inc. This site is not created or endorsed by Etsy, Inc.
