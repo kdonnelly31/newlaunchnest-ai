@@ -2272,10 +2272,13 @@ app.get('/p/:param', async (req, res) => {
       // param here, is what lets crawlers still follow the Buy-on-Etsy
       // links off this page even though the page itself won't be indexed.
       indexable: false,
-      // See the matching comment on /api/landing-pages -- only that route
-      // ever hands out a link with this marker, so seeing it here means
-      // this is the seller's own tab, fresh off creating the page.
-      showBackLink: req.query.owner === '1',
+      // Kim asked to stop showing the "← Manage My Landing Pages" link on
+      // a generated /p/:param page (the homepage is unaffected -- it never
+      // set this in the first place, see GET / above). The ?owner=1 marker
+      // itself still gets attached and scrubbed from the address bar as
+      // before (see the client-side script below); only the link it used to
+      // unlock is gone now.
+      showBackLink: false,
     }));
   } catch (err) {
     // A malformed content snapshot can make rendering throw. This route is
