@@ -1322,13 +1322,25 @@ app.post('/api/admin/homepage', requireAdmin, async (req, res) => {
   }
 
   try {
-    const { data: existingPage, error: existingPageError } = await supabaseAdmin
+    // Not .maybeSingle() -- a listing the admin has regenerated a page for
+    // before has MORE than one row here on purpose (canonicalizeOlderPages,
+    // lib/duplicateListings.js, keeps every older page viewable rather than
+    // deleting it), which made .maybeSingle() throw "multiple rows
+    // returned" the first time this route was tested for real. Among
+    // duplicates, that same file's own convention is what decides which one
+    // is "primary": the row with canonical_url still null (every other
+    // duplicate gets canonical_url pointed at it) -- falling back to the
+    // newest only if that's somehow missing.
+    const { data: existingPages, error: existingPageError } = await supabaseAdmin
       .from('landing_pages')
-      .select('id')
+      .select('id, canonical_url, created_at')
       .eq('user_id', req.adminUser.id)
-      .eq('listing_id', listingId)
-      .maybeSingle();
+      .eq('listing_id', listingId);
     if (existingPageError) throw existingPageError;
+
+    const existingPage = existingPages?.length
+      ? (existingPages.find(p => !p.canonical_url) ?? existingPages.sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0])
+      : null;
 
     const pageId = existingPage
       ? existingPage.id
