@@ -24,7 +24,7 @@ import { createMtoStore } from './lib/mtoStore.js';
 import { syncMadeToOrderReceipts } from './lib/etsySync.js';
 import { importAsset } from './lib/assetImporter.js';
 import { SOCIAL_PLATFORMS } from './lib/pageStorySchema.js';
-import { buildPriceLineFact, buildBuyLinkFact, buildAvailabilityFact } from './lib/listingFacts.js';
+import { buildPriceLineFact, buildBuyLinkFact, buildAvailabilityFact, applyHomepageCtaOverride } from './lib/listingFacts.js';
 import { assembleLandingPage } from './lib/landingPageAssembly.js';
 import { buildSitemapXml, buildPageUrl } from './lib/sitemap.js';
 import { canonicalizeOlderPages } from './lib/duplicateListings.js';
@@ -590,7 +590,15 @@ async function refreshListingAvailability(listing, storedPrice, { includeImages 
 // anymore. The homepage isn't a shared link in that sense -- it's Kim's own
 // marketing storefront, where she deliberately swaps her Etsy photos in and
 // out for marketing purposes and expects the homepage to follow.
-async function buildLiveLandingPageProps(content, { livePhotos = false } = {}) {
+// ctaListingId: only ever set on the homepage row (see migration
+// 20261221135414 and POST /api/admin/homepage) -- when the listing above
+// comes back unavailable, this live-checks ctaListingId and, if IT is
+// active, redirects every buy button there instead of showing "Currently
+// Unavailable" (applyHomepageCtaOverride in lib/listingFacts.js does the
+// actual override; this is just the live fetch it needs). Skipped entirely
+// when the listing is available, so a healthy homepage never pays for the
+// extra Etsy call.
+async function buildLiveLandingPageProps(content, { livePhotos = false, ctaListingId = null } = {}) {
   const { listing, price, originalPrice, saleEndsAt, images: liveImages } = await refreshListingAvailability(content.listing, content.price, { includeImages: livePhotos });
 
   let liveListing = listing;
@@ -615,6 +623,16 @@ async function buildLiveLandingPageProps(content, { livePhotos = false } = {}) {
     // pagePlan.images below, so every path that can show a photo shows the
     // current ones.
     liveListing = { ...listing, images: liveImages };
+  }
+
+  if (ctaListingId && liveListing?.availability && !liveListing.availability.isAvailable) {
+    let ctaListing = null;
+    try {
+      ctaListing = await etsyFetch(`/listings/${ctaListingId}`);
+    } catch (err) {
+      console.error('Homepage CTA replacement listing check failed, falling back to shop link:', err.message);
+    }
+    liveListing = applyHomepageCtaOverride(liveListing, ctaListingId, ctaListing);
   }
 
   if (pagePlan) {
@@ -727,6 +745,63 @@ async function getAllActiveListings(shopId) {
   return listings;
 }
 
+// Every Etsy listing state an admin might want to hand to a shopper (or,
+// for inactive/draft/expired/sold_out ones, pick as a replacement's
+// replacement) -- see GET /api/admin/shop-listings, the only caller. Unlike
+// getAllActiveListings above (customer-facing, active only), this is
+// admin-only and deliberately shows everything.
+const ADMIN_LISTING_STATES = ['active', 'inactive', 'draft', 'expired', 'sold_out'];
+
+// Like etsyFetch, but with the Bearer token getValidEtsyToken returns --
+// needed because unlike every other listing read in this file (plain
+// etsyFetch, no auth), Etsy requires the listings_r OAuth scope to see a
+// shop's non-active listings (confirmed directly against the real API: the
+// unauthenticated call 401s even for state=active on this endpoint). Same
+// retry-on-429 behavior as etsyFetch and listMtoReceipts.
+async function etsyFetchAuthed(path, accessToken, attempt = 0) {
+  const res = await fetch(`${ETSY_BASE}${path}`, {
+    headers: { 'x-api-key': API_KEY_HEADER, Authorization: `Bearer ${accessToken}` },
+  });
+
+  if (res.status === 429 && attempt < ETSY_FETCH_MAX_RETRIES) {
+    const retryAfterSec = Number(res.headers.get('retry-after'));
+    const delayMs = Math.min(
+      Number.isFinite(retryAfterSec) && retryAfterSec > 0
+        ? retryAfterSec * 1000
+        : 500 * 2 ** attempt,
+      ETSY_FETCH_MAX_DELAY_MS,
+    );
+    await sleep(delayMs);
+    return etsyFetchAuthed(path, accessToken, attempt + 1);
+  }
+
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Etsy API ${res.status}: ${body}`);
+  }
+  return res.json();
+}
+
+// getListingsByShop (the generic, non-"/active" endpoint) takes a `state`
+// param with exactly the ADMIN_LISTING_STATES values above -- one call per
+// state, same pagination approach as getAllActiveListings.
+async function getListingsByState(shopId, state, accessToken) {
+  const firstPage = await etsyFetchAuthed(`/shops/${shopId}/listings?state=${state}&limit=${PAGE_SIZE}&offset=0`, accessToken);
+  const listings = [...firstPage.results];
+
+  const remainingOffsets = [];
+  for (let offset = PAGE_SIZE; offset < firstPage.count; offset += PAGE_SIZE) {
+    remainingOffsets.push(offset);
+  }
+
+  const pages = await mapWithConcurrency(remainingOffsets, offset =>
+    etsyFetchAuthed(`/shops/${shopId}/listings?state=${state}&limit=${PAGE_SIZE}&offset=${offset}`, accessToken)
+  );
+  for (const page of pages) listings.push(...page.results);
+
+  return listings.map(listing => ({ ...listing, _adminState: state }));
+}
+
 // findAllActiveListingsByShop doesn't honor includes=Images, so images are
 // fetched separately via the batch listings endpoint, chunked to stay under
 // Etsy's per-request listing_ids limit.
@@ -817,7 +892,7 @@ app.get('/', async (req, res, next) => {
   try {
     const { data: row, error } = await supabaseAdmin
       .from('landing_pages')
-      .select('content, indexable, slug, short_id')
+      .select('content, indexable, slug, short_id, cta_listing_id')
       .eq('is_homepage', true)
       .maybeSingle();
 
@@ -827,7 +902,7 @@ app.get('/', async (req, res, next) => {
     // not a link a seller has already shared, so it's the one place that
     // should always show whatever photos are currently on Etsy. See
     // buildLiveLandingPageProps's comment for why /p/:param below doesn't.
-    const { listing, price, originalPrice, pagePlan } = await buildLiveLandingPageProps(row.content, { livePhotos: true });
+    const { listing, price, originalPrice, pagePlan } = await buildLiveLandingPageProps(row.content, { livePhotos: true, ctaListingId: row.cta_listing_id });
 
     res.set('Content-Type', 'text/html').send(renderLandingPageDocument({
       ...row.content,
@@ -1130,6 +1205,153 @@ app.get('/api/admin/profiles/:id/pages', requireAdmin, async (req, res) => {
   }
 });
 
+// Feeds my-pages.html's admin-only "Switch Homepage" picker -- unlike GET
+// /api/shop/:shopName (customer-facing, active listings only, no auth
+// needed), this shows every state ADMIN_LISTING_STATES lists, tagged so the
+// UI can label each card and restrict the required-replacement dropdown to
+// active ones. No :shopName param -- etsy_seller_connection is a singleton
+// (one connected shop for the whole app, see getValidEtsyToken), so this
+// always means Kim's own shop, never an arbitrary typed name.
+app.get('/api/admin/shop-listings', requireAdmin, async (req, res) => {
+  if (!supabaseAdmin) {
+    return res.status(503).json({ error: 'Admin features are not configured on the server.' });
+  }
+
+  try {
+    const etsyToken = await getValidEtsyToken(supabaseAdmin, ETSY_API_KEY);
+    if (!etsyToken) {
+      return res.status(503).json({ error: 'No Etsy seller connection configured — connect Etsy from the admin panel first.' });
+    }
+
+    const listingsByState = await Promise.all(
+      ADMIN_LISTING_STATES.map(state => getListingsByState(etsyToken.shopId, state, etsyToken.accessToken))
+    );
+    const rawListings = listingsByState.flat();
+    rawListings.sort((a, b) => (b.created_timestamp ?? 0) - (a.created_timestamp ?? 0));
+
+    const imagesByListingId = await getListingImages(rawListings.map(l => l.listing_id));
+
+    res.json({
+      listings: rawListings.map(listing => ({
+        id: listing.listing_id,
+        title: listing.title,
+        state: listing._adminState,
+        image: imagesByListingId.get(listing.listing_id) ?? null,
+      })),
+    });
+  } catch (err) {
+    console.error(err);
+    // The one connected Etsy account was authorized before listings_r
+    // (added alongside this feature -- see /auth/etsy/connect's scope) was
+    // requested -- a 401 here almost always means that, not a real outage.
+    const message = /Etsy API 401/.test(err.message)
+      ? 'Etsy rejected the request — reconnect Etsy from the admin panel (it needs the updated "Read your listings" permission).'
+      : err.message;
+    res.status(502).json({ error: message });
+  }
+});
+
+// Switches the site homepage (is_homepage, migration 20261204000000) to a
+// different Etsy listing -- reuses an existing landing_pages row for that
+// listing if the admin already has one, otherwise creates one via the same
+// pipeline POST /api/landing-pages uses (createLandingPageForListing).
+// ctaListingId is only required (and only honored) when the chosen listing
+// isn't active -- see lib/listingFacts.js's applyHomepageCtaOverride for how
+// it's used at render time.
+app.post('/api/admin/homepage', requireAdmin, async (req, res) => {
+  if (!anthropic) {
+    return res.status(503).json({ error: 'ANTHROPIC_API_KEY is not configured on the server.' });
+  }
+  if (!supabaseAdmin) {
+    return res.status(503).json({ error: 'Landing pages are not configured on the server.' });
+  }
+
+  const listingId = Number(req.body?.listingId);
+  if (!listingId) {
+    return res.status(400).json({ error: 'Missing listingId.' });
+  }
+  const ctaListingIdRaw = req.body?.ctaListingId;
+  const requestedCtaListingId = ctaListingIdRaw ? Number(ctaListingIdRaw) : null;
+
+  // etsyFetchAuthed, not the plain public etsyFetch -- a draft listing in
+  // particular isn't guaranteed visible without the listings_r-scoped token
+  // (same reasoning as GET /api/admin/shop-listings), and this route needs
+  // to work for any state the picker showed, draft included.
+  const etsyToken = await getValidEtsyToken(supabaseAdmin, ETSY_API_KEY);
+  if (!etsyToken) {
+    return res.status(503).json({ error: 'No Etsy seller connection configured — connect Etsy from the admin panel first.' });
+  }
+
+  let listing;
+  try {
+    listing = await etsyFetchAuthed(`/listings/${listingId}?includes=Images,Shop`, etsyToken.accessToken);
+  } catch (err) {
+    console.error(err);
+    return res.status(502).json({ error: err.message });
+  }
+
+  // cta_listing_id only ever matters once this listing is confirmed
+  // inactive -- re-verified here rather than trusting whatever state the
+  // admin's picker last showed, same reasoning as the live check this
+  // triggers again on every homepage view.
+  let ctaListingId = null;
+  if (listing.state !== 'active') {
+    if (!requestedCtaListingId) {
+      return res.status(400).json({ error: "That listing isn't active — choose a replacement from your active listings." });
+    }
+    let ctaListing;
+    try {
+      ctaListing = await etsyFetchAuthed(`/listings/${requestedCtaListingId}`, etsyToken.accessToken);
+    } catch (err) {
+      console.error(err);
+      return res.status(502).json({ error: `Couldn't check the replacement listing: ${err.message}` });
+    }
+    if (ctaListing.state !== 'active') {
+      return res.status(400).json({ error: 'The replacement listing must be active.' });
+    }
+    ctaListingId = requestedCtaListingId;
+  }
+
+  try {
+    const { data: existingPage, error: existingPageError } = await supabaseAdmin
+      .from('landing_pages')
+      .select('id')
+      .eq('user_id', req.adminUser.id)
+      .eq('listing_id', listingId)
+      .maybeSingle();
+    if (existingPageError) throw existingPageError;
+
+    const pageId = existingPage
+      ? existingPage.id
+      : (await createLandingPageForListing({ userId: req.adminUser.id, listing, authHeader: req.headers.authorization })).id;
+
+    // set_homepage (migration 20261221135414) does its own auth.uid()-based
+    // admin + page-ownership checks, so it has to be called as the admin's
+    // own session, not the service-role client -- under the service role
+    // auth.uid() is null and the function would reject every call.
+    const supabaseAsAdmin = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: { persistSession: false },
+      global: { headers: { Authorization: req.headers.authorization } },
+    });
+    const { error: rpcError } = await supabaseAsAdmin.rpc('set_homepage', {
+      p_page_id: pageId,
+      p_cta_listing_id: ctaListingId,
+    });
+    if (rpcError) throw rpcError;
+
+    res.json({ ok: true, pageId });
+  } catch (err) {
+    console.error(err);
+    if (err instanceof Anthropic.AuthenticationError) {
+      return res.status(502).json({ error: 'Invalid Anthropic API key.' });
+    }
+    if (err instanceof Anthropic.RateLimitError) {
+      return res.status(502).json({ error: 'Rate limited by Anthropic API — try again shortly.' });
+    }
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/admin/mto/sync-now', requireAdmin, async (req, res) => {
   try {
     const result = await runMtoSync('manual');
@@ -1409,7 +1631,14 @@ app.get('/auth/etsy/connect', (req, res) => {
   url.searchParams.set('response_type', 'code');
   url.searchParams.set('client_id', ETSY_API_KEY);
   url.searchParams.set('redirect_uri', ETSY_OAUTH_REDIRECT_URI);
-  url.searchParams.set('scope', 'transactions_r');
+  // listings_r added alongside the original transactions_r (made-to-order
+  // receipt sync) so GET /api/admin/shop-listings can read non-active
+  // listings too -- the public etsyFetch() every other listing read uses has
+  // no auth at all and only ever sees active listings (findAllListingsByShop
+  // without includes=... requires this scope for inactive/draft/expired/
+  // sold_out). Widening this is additive -- an admin who already connected
+  // under the old scope just needs to reconnect once via the admin panel.
+  url.searchParams.set('scope', 'transactions_r listings_r');
   url.searchParams.set('state', state);
   url.searchParams.set('code_challenge', codeChallenge);
   url.searchParams.set('code_challenge_method', 'S256');
@@ -1783,6 +2012,133 @@ app.post('/api/tiktok/post', requireApproved, upload.single('video'), async (req
   }
 });
 
+// The AI-generation + insert pipeline behind POST /api/landing-pages --
+// pulled out so POST /api/admin/homepage (switching the site homepage to a
+// listing the admin has no existing page for yet) can run the exact same
+// pipeline instead of a second, drifting copy. `listing` is passed in
+// already-fetched (with includes=Images,Shop) because each of this
+// function's two callers has its own reason to have fetched it first
+// (assertShopAllowed below needs it before this runs at all; the admin
+// route needs it to check listing.state before deciding whether a
+// ctaListingId is required). Throws on failure -- callers decide the HTTP
+// status, since the two routes map errors slightly differently (502 vs 500).
+async function createLandingPageForListing({ userId, listing, authHeader }) {
+  // Each of these starts its fetch immediately (a called async function
+  // runs up to its first await before returning the pending Promise), so
+  // kicking them off here -- before assembleLandingPage below, which
+  // itself immediately starts the slow AI call -- is what makes all of
+  // this run concurrently rather than the AI call waiting on Etsy or vice
+  // versa. assembleLandingPage awaits them together internally.
+  const priceInfoPromise = getBuyerPrice(listing.listing_id).then(buyerPrice => {
+    // This stored price is just the fallback used if a later live view's
+    // Etsy call fails (see refreshListingAvailability, which always runs
+    // on an actual page view) -- still worth getting right at creation
+    // time so that fallback reflects an active sale too, not just the
+    // regular price.
+    const price = buyerPrice?.has_discount && buyerPrice.discounted_price
+      ? moneyToDecimal(buyerPrice.discounted_price)
+      : listing.price
+        ? moneyToDecimal(listing.price)
+        : null;
+    const originalPrice = buyerPrice?.has_discount && buyerPrice.discounted_price && listing.price
+      ? moneyToDecimal(listing.price)
+      : null;
+    // Only meaningful alongside an actual discount -- buildPriceLineFact
+    // ignores this unless originalPrice is also set.
+    const saleEndsAt = buyerPrice?.has_discount ? buyerPrice.discount_end_epoch ?? null : null;
+    return { price, originalPrice, saleEndsAt };
+  });
+
+  // Shipping/returns/variation facts -- each independently best-effort,
+  // see the comment on getShippingProfile/getReturnPolicy/getListingInventory.
+  const shopId = listing.shop?.shop_id;
+  const shippingProfilePromise = getShippingProfile(shopId, listing.shipping_profile_id);
+  const returnPolicyPromise = getReturnPolicy(shopId, listing.return_policy_id);
+  const inventoryPromise = listing.has_variations ? getListingInventory(listing.listing_id) : Promise.resolve(null);
+
+  const { pagePlan, facts, price, originalPrice } = await assembleLandingPage({
+    anthropic,
+    listing,
+    shippingProfile: shippingProfilePromise,
+    returnPolicy: returnPolicyPromise,
+    inventory: inventoryPromise,
+    priceInfo: priceInfoPromise,
+    platforms: SOCIAL_PLATFORMS,
+    ...(SELLER_TIMEZONE ? { timezone: SELLER_TIMEZONE } : {}),
+  });
+
+  // Best-effort: theme the page with a color pulled from the shop's own
+  // icon/banner/listing photo. Never blocks page creation on failure --
+  // a bad or missing image just keeps the default theme.
+  let colors = null;
+  const brandImageUrl = listing.shop?.icon_url_fullxfull || listing.shop?.image_url_760x100 || listing.images?.[0]?.url_fullxfull;
+  if (brandImageUrl) {
+    try {
+      colors = await extractAccentColor(brandImageUrl);
+    } catch (err) {
+      console.error('Brand color extraction failed, using default theme:', err.message);
+    }
+  }
+
+  const content = { schemaVersion: 2, listing, price, colors, pagePlan, facts };
+
+  // Insert as the caller, not the service role: the "Users can insert landing
+  // pages within their allowance" RLS policy is the real paywall enforcement
+  // point, and service-role inserts bypass RLS entirely -- which would let
+  // concurrent requests that all passed the pre-check above each mint a page.
+  const supabaseAsUser = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: { persistSession: false },
+    global: { headers: { Authorization: authHeader } },
+  });
+
+  // The slug is cosmetic/SEO-only -- every lookup goes by short_id, so a
+  // slug collision between two different listings (or one stripped down
+  // to '' by buildSlug, e.g. a title that was only the word "Etsy") is
+  // harmless. short_id is the real identity and must be unique, so retry
+  // a handful of times on the rare collision (23505) rather than failing
+  // page creation over it.
+  const slug = buildSlug(listing.title);
+  let row, insertError;
+  for (let attempt = 0; attempt < 5 && !row; attempt++) {
+    const shortId = generateShortId();
+    const result = await supabaseAsUser
+      .from('landing_pages')
+      .insert({ user_id: userId, listing_id: listing.listing_id, content, slug, short_id: shortId })
+      .select('id, slug, short_id')
+      .single();
+    if (!result.error) { row = result.data; break; }
+    insertError = result.error;
+    if (result.error.code !== '23505') break;
+  }
+  if (!row) {
+    throw insertError;
+  }
+
+  // Best-effort: if this seller already has another page for the same
+  // Etsy listing (most often a refreshed/regenerated page), the new one
+  // becomes "primary" and every older page for that listing_id gets
+  // canonicalized to it -- see lib/duplicateListings.js. Never blocks
+  // page creation; a failure here just means the dupe cleanup is missed
+  // for this one page, not that creation fails.
+  try {
+    await canonicalizeOlderPages({
+      supabaseAdmin, listingId: listing.listing_id, primaryPageId: row.id,
+      primarySlug: row.slug, primaryShortId: row.short_id, siteUrl: SITE_URL,
+    });
+  } catch (err) {
+    console.error('canonicalizeOlderPages failed:', err.message);
+  }
+
+  // Best-effort -- see lib/indexNow.js's own comment on why this is
+  // awaited with a short timeout rather than truly backgrounded (this is
+  // a serverless function, not a long-lived process). Never blocks a
+  // failed/slow IndexNow call from completing page creation; errors are
+  // only logged.
+  await notifyIndexNow({ key: INDEXNOW_KEY, host: new URL(SITE_URL).host, urls: [buildPageUrl(SITE_URL, { slug: row.slug, shortId: row.short_id })] });
+
+  return row;
+}
+
 app.post('/api/landing-pages', requireApproved, async (req, res) => {
   if (!anthropic) {
     return res.status(503).json({ error: 'ANTHROPIC_API_KEY is not configured on the server.' });
@@ -1823,119 +2179,7 @@ app.post('/api/landing-pages', requireApproved, async (req, res) => {
   if (!assertShopAllowed(req, res, listing.shop?.shop_name || '')) return;
 
   try {
-    // Each of these starts its fetch immediately (a called async function
-    // runs up to its first await before returning the pending Promise), so
-    // kicking them off here -- before assembleLandingPage below, which
-    // itself immediately starts the slow AI call -- is what makes all of
-    // this run concurrently rather than the AI call waiting on Etsy or vice
-    // versa. assembleLandingPage awaits them together internally.
-    const priceInfoPromise = getBuyerPrice(listing.listing_id).then(buyerPrice => {
-      // This stored price is just the fallback used if a later live view's
-      // Etsy call fails (see refreshListingAvailability, which always runs
-      // on an actual page view) -- still worth getting right at creation
-      // time so that fallback reflects an active sale too, not just the
-      // regular price.
-      const price = buyerPrice?.has_discount && buyerPrice.discounted_price
-        ? moneyToDecimal(buyerPrice.discounted_price)
-        : listing.price
-          ? moneyToDecimal(listing.price)
-          : null;
-      const originalPrice = buyerPrice?.has_discount && buyerPrice.discounted_price && listing.price
-        ? moneyToDecimal(listing.price)
-        : null;
-      // Only meaningful alongside an actual discount -- buildPriceLineFact
-      // ignores this unless originalPrice is also set.
-      const saleEndsAt = buyerPrice?.has_discount ? buyerPrice.discount_end_epoch ?? null : null;
-      return { price, originalPrice, saleEndsAt };
-    });
-
-    // Shipping/returns/variation facts -- each independently best-effort,
-    // see the comment on getShippingProfile/getReturnPolicy/getListingInventory.
-    const shopId = listing.shop?.shop_id;
-    const shippingProfilePromise = getShippingProfile(shopId, listing.shipping_profile_id);
-    const returnPolicyPromise = getReturnPolicy(shopId, listing.return_policy_id);
-    const inventoryPromise = listing.has_variations ? getListingInventory(listing.listing_id) : Promise.resolve(null);
-
-    const { pagePlan, facts, price, originalPrice } = await assembleLandingPage({
-      anthropic,
-      listing,
-      shippingProfile: shippingProfilePromise,
-      returnPolicy: returnPolicyPromise,
-      inventory: inventoryPromise,
-      priceInfo: priceInfoPromise,
-      platforms: SOCIAL_PLATFORMS,
-      ...(SELLER_TIMEZONE ? { timezone: SELLER_TIMEZONE } : {}),
-    });
-
-    // Best-effort: theme the page with a color pulled from the shop's own
-    // icon/banner/listing photo. Never blocks page creation on failure --
-    // a bad or missing image just keeps the default theme.
-    let colors = null;
-    const brandImageUrl = listing.shop?.icon_url_fullxfull || listing.shop?.image_url_760x100 || listing.images?.[0]?.url_fullxfull;
-    if (brandImageUrl) {
-      try {
-        colors = await extractAccentColor(brandImageUrl);
-      } catch (err) {
-        console.error('Brand color extraction failed, using default theme:', err.message);
-      }
-    }
-
-    const content = { schemaVersion: 2, listing, price, colors, pagePlan, facts };
-
-    // Insert as the caller, not the service role: the "Users can insert landing
-    // pages within their allowance" RLS policy is the real paywall enforcement
-    // point, and service-role inserts bypass RLS entirely -- which would let
-    // concurrent requests that all passed the pre-check above each mint a page.
-    const supabaseAsUser = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-      auth: { persistSession: false },
-      global: { headers: { Authorization: req.headers.authorization } },
-    });
-
-    // The slug is cosmetic/SEO-only -- every lookup goes by short_id, so a
-    // slug collision between two different listings (or one stripped down
-    // to '' by buildSlug, e.g. a title that was only the word "Etsy") is
-    // harmless. short_id is the real identity and must be unique, so retry
-    // a handful of times on the rare collision (23505) rather than failing
-    // page creation over it.
-    const slug = buildSlug(listing.title);
-    let row, insertError;
-    for (let attempt = 0; attempt < 5 && !row; attempt++) {
-      const shortId = generateShortId();
-      const result = await supabaseAsUser
-        .from('landing_pages')
-        .insert({ user_id: req.user.id, listing_id: listing.listing_id, content, slug, short_id: shortId })
-        .select('id, slug, short_id')
-        .single();
-      if (!result.error) { row = result.data; break; }
-      insertError = result.error;
-      if (result.error.code !== '23505') break;
-    }
-    if (!row) {
-      console.error(insertError);
-      return res.status(500).json({ error: insertError.message });
-    }
-
-    // Best-effort: if this seller already has another page for the same
-    // Etsy listing (most often a refreshed/regenerated page), the new one
-    // becomes "primary" and every older page for that listing_id gets
-    // canonicalized to it -- see lib/duplicateListings.js. Never blocks
-    // page creation; a failure here just means the dupe cleanup is missed
-    // for this one page, not that creation fails.
-    try {
-      await canonicalizeOlderPages({
-        supabaseAdmin, listingId: listing.listing_id, primaryPageId: row.id,
-        primarySlug: row.slug, primaryShortId: row.short_id, siteUrl: SITE_URL,
-      });
-    } catch (err) {
-      console.error('canonicalizeOlderPages failed:', err.message);
-    }
-
-    // Best-effort -- see lib/indexNow.js's own comment on why this is
-    // awaited with a short timeout rather than truly backgrounded (this is
-    // a serverless function, not a long-lived process). Never blocks a
-    // failed/slow IndexNow call from completing page creation; errors are
-    // only logged.
-    await notifyIndexNow({ key: INDEXNOW_KEY, host: new URL(SITE_URL).host, urls: [buildPageUrl(SITE_URL, { slug: row.slug, shortId: row.short_id })] });
+    const row = await createLandingPageForListing({ userId: req.user.id, listing, authHeader: req.headers.authorization });
 
     // ?owner=1 unlocks the Back-to-My-Pages link -- see /p/:param and
     // lib/landingPageTemplate.js's renderShareBar. My Landing Pages' "View

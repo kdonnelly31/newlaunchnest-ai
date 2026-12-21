@@ -108,6 +108,130 @@
   #buy-more-message.success {
     color: #1a7a35;
   }
+  .homepage-switcher {
+    max-width: 900px;
+    margin: 0 auto 2rem;
+    padding: 1.25rem 1.5rem;
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .homepage-switcher h2 {
+    margin: 0 0 .25rem;
+    font-size: 1.1rem;
+  }
+  .homepage-switcher > p {
+    margin: 0 0 1rem;
+    color: var(--muted);
+    font-size: .9rem;
+  }
+  .switcher-row {
+    display: flex;
+    gap: .5rem;
+    margin-bottom: .75rem;
+  }
+  .switcher-row button, .switcher-confirm-btn {
+    padding: .55rem 1rem;
+    border: none;
+    border-radius: 6px;
+    background: var(--accent);
+    color: white;
+    font-size: .9rem;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .switcher-row button:disabled, .switcher-confirm-btn:disabled {
+    opacity: .6;
+    cursor: not-allowed;
+  }
+  #switcher-status {
+    min-height: 1.1rem;
+    margin: 0 0 .75rem;
+    font-size: .85rem;
+    color: var(--muted);
+  }
+  #switcher-status.error { color: var(--error); }
+  .switcher-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+    gap: .75rem;
+    margin-bottom: 1rem;
+  }
+  .switcher-card {
+    display: flex;
+    flex-direction: column;
+    gap: .4rem;
+    padding: .6rem;
+    border: 2px solid var(--border);
+    border-radius: 8px;
+    background: white;
+    cursor: pointer;
+    text-align: left;
+    font-family: inherit;
+  }
+  .switcher-card:hover {
+    border-color: var(--accent);
+  }
+  .switcher-card.selected {
+    border-color: var(--accent);
+    background: #fdf0e6;
+  }
+  .switcher-card img {
+    width: 100%;
+    height: 100px;
+    object-fit: cover;
+    border-radius: 6px;
+    background: #f0ece6;
+  }
+  .switcher-card .title {
+    font-size: .8rem;
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+  .switcher-state-badge {
+    display: inline-block;
+    align-self: flex-start;
+    padding: .1rem .5rem;
+    border-radius: 999px;
+    font-size: .65rem;
+    font-weight: 600;
+    letter-spacing: .02em;
+    text-transform: uppercase;
+    background: #ece6dc;
+    color: var(--muted);
+  }
+  .switcher-state-badge.active {
+    background: #d9f0de;
+    color: #1a7a35;
+  }
+  .switcher-cta {
+    margin-bottom: 1rem;
+    padding: .75rem;
+    background: #fdf0e6;
+    border-radius: 8px;
+  }
+  .switcher-cta p {
+    margin: 0 0 .5rem;
+    font-size: .85rem;
+  }
+  .switcher-cta select {
+    width: 100%;
+    padding: .5rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-family: inherit;
+    font-size: .9rem;
+  }
+  #switcher-result {
+    margin-top: .75rem;
+    font-size: .85rem;
+  }
+  #switcher-result.error { color: var(--error); }
+  #switcher-result.success { color: #1a7a35; }
   .pages-grid {
     max-width: 900px;
     margin: 0 auto;
@@ -394,6 +518,24 @@
     </details>
   </div>
 
+  <div class="homepage-switcher" id="homepage-switcher" style="display:none;">
+    <h2>Switch Homepage</h2>
+    <p>Pick any listing from your shop — active, inactive, draft, expired, or sold out — to become the live homepage at launchnestai.com. Choosing one that isn't active will ask you to pick a replacement listing for the buy buttons.</p>
+    <div class="switcher-row">
+      <button type="button" id="switcher-search-btn">Load My Shop's Listings</button>
+    </div>
+    <p id="switcher-status"></p>
+    <div class="switcher-grid" id="switcher-grid"></div>
+    <div class="switcher-cta" id="switcher-cta" hidden>
+      <p id="switcher-cta-message"></p>
+      <select id="switcher-cta-select">
+        <option value="">Select a replacement listing…</option>
+      </select>
+    </div>
+    <button type="button" class="switcher-confirm-btn" id="switcher-confirm-btn" disabled>Set as Homepage</button>
+    <p id="switcher-result"></p>
+  </div>
+
   <p id="status">Loading your pages…</p>
   <div class="pages-grid" id="pages-grid" style="display:none;"></div>
 
@@ -664,6 +806,152 @@
       `;
     }
 
+    // Admin-only -- see server.js's GET /api/admin/shop-listings and POST
+    // /api/admin/homepage. Lets Kim pick any listing from her shop (any
+    // state) to become the live homepage; picking one that isn't active
+    // requires choosing an active replacement listing too, whose buy buttons
+    // then stand in for the inactive one (see lib/listingFacts.js's
+    // applyHomepageCtaOverride). No shop-name input -- there's only ever one
+    // connected Etsy shop (the server's etsy_seller_connection), so this is
+    // always that one.
+    function initHomepageSwitcher(supabase) {
+      document.getElementById('homepage-switcher').style.display = 'block';
+
+      const searchBtn = document.getElementById('switcher-search-btn');
+      const switcherStatus = document.getElementById('switcher-status');
+      const grid = document.getElementById('switcher-grid');
+      const ctaPanel = document.getElementById('switcher-cta');
+      const ctaMessage = document.getElementById('switcher-cta-message');
+      const ctaSelect = document.getElementById('switcher-cta-select');
+      const confirmBtn = document.getElementById('switcher-confirm-btn');
+      const resultEl = document.getElementById('switcher-result');
+
+      let listings = [];
+      let selectedListingId = null;
+
+      function updateConfirmEnabled() {
+        const selected = listings.find(l => l.id === selectedListingId);
+        confirmBtn.disabled = !selected || (selected.state !== 'active' && !ctaSelect.value);
+      }
+
+      function renderGrid() {
+        grid.innerHTML = listings.map(listing => `
+          <button type="button" class="switcher-card${listing.id === selectedListingId ? ' selected' : ''}" data-listing-id="${listing.id}">
+            <img src="${listing.image || ''}" alt="" loading="lazy" />
+            <span class="switcher-state-badge${listing.state === 'active' ? ' active' : ''}">${escapeHtml(listing.state.replace('_', ' '))}</span>
+            <span class="title">${escapeHtml(listing.title)}</span>
+          </button>
+        `).join('');
+      }
+
+      async function search() {
+        switcherStatus.className = '';
+        switcherStatus.textContent = 'Loading your shop\'s listings…';
+        grid.innerHTML = '';
+        ctaPanel.hidden = true;
+        resultEl.textContent = '';
+        selectedListingId = null;
+        confirmBtn.disabled = true;
+
+        const { data: { session } } = await supabase.auth.getSession();
+        if (!session) {
+          switcherStatus.className = 'error';
+          switcherStatus.textContent = 'Your session expired — please log in again.';
+          return;
+        }
+
+        try {
+          const res = await fetch('/api/admin/shop-listings', {
+            headers: { Authorization: `Bearer ${session.access_token}` },
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            switcherStatus.className = 'error';
+            switcherStatus.textContent = data.error || 'Could not load listings.';
+            return;
+          }
+          listings = data.listings;
+          switcherStatus.textContent = listings.length ? `${listings.length} listing(s) found.` : 'No listings found in your shop.';
+          renderGrid();
+        } catch (err) {
+          switcherStatus.className = 'error';
+          switcherStatus.textContent = 'Failed to reach the server: ' + err.message;
+        }
+      }
+
+      searchBtn.addEventListener('click', search);
+
+      grid.addEventListener('click', (e) => {
+        const card = e.target.closest('.switcher-card');
+        if (!card) return;
+        selectedListingId = Number(card.dataset.listingId);
+        renderGrid();
+
+        const selected = listings.find(l => l.id === selectedListingId);
+        resultEl.textContent = '';
+        if (selected.state === 'active') {
+          ctaPanel.hidden = true;
+          ctaSelect.value = '';
+        } else {
+          ctaMessage.textContent = `"${selected.title}" isn't active (${selected.state.replace('_', ' ')}) — pick an active listing for the buy buttons to point to instead.`;
+          ctaSelect.innerHTML = '<option value="">Select a replacement listing…</option>' +
+            listings.filter(l => l.state === 'active' && l.id !== selectedListingId)
+              .map(l => `<option value="${l.id}">${escapeHtml(l.title)}</option>`).join('');
+          ctaPanel.hidden = false;
+        }
+        updateConfirmEnabled();
+      });
+
+      ctaSelect.addEventListener('change', updateConfirmEnabled);
+
+      confirmBtn.addEventListener('click', async () => {
+        const selected = listings.find(l => l.id === selectedListingId);
+        if (!selected) return;
+        const ctaListingId = selected.state === 'active' ? null : Number(ctaSelect.value);
+
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = 'Switching…';
+        resultEl.className = '';
+        resultEl.textContent = '';
+
+        const { data: { session } } = await supabase.auth.getSession();
+        if (!session) {
+          resultEl.className = 'error';
+          resultEl.textContent = 'Your session expired — please log in again.';
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = 'Set as Homepage';
+          return;
+        }
+
+        try {
+          const res = await fetch('/api/admin/homepage', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
+            body: JSON.stringify({ listingId: selectedListingId, ctaListingId }),
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            resultEl.className = 'error';
+            resultEl.textContent = data.error || 'Could not switch the homepage.';
+            confirmBtn.disabled = false;
+            confirmBtn.textContent = 'Set as Homepage';
+            return;
+          }
+          resultEl.className = 'success';
+          resultEl.textContent = 'Homepage switched! Reloading…';
+          // The pages grid below was already rendered with the old
+          // is_homepage flags -- a reload is the simplest way to pick up
+          // the new badge rather than hand-patching two cards' state.
+          setTimeout(() => window.location.reload(), 1200);
+        } catch (err) {
+          resultEl.className = 'error';
+          resultEl.textContent = 'Failed to reach the server: ' + err.message;
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = 'Set as Homepage';
+        }
+      });
+    }
+
     async function init() {
       const configRes = await fetch('/api/config');
       if (!configRes.ok) {
@@ -831,6 +1119,8 @@
             }
           });
         }
+      } else {
+        initHomepageSwitcher(supabase);
       }
 
       // RLS ("Users can view their own landing pages") restricts this to the
