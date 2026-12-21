@@ -804,8 +804,15 @@ async function getListingsByState(shopId, state, accessToken) {
 
 // findAllActiveListingsByShop doesn't honor includes=Images, so images are
 // fetched separately via the batch listings endpoint, chunked to stay under
-// Etsy's per-request listing_ids limit.
-async function getListingImages(listingIds) {
+// Etsy's per-request listing_ids limit. accessToken is optional -- the
+// customer-facing caller (GET /api/shop/:shopName) only ever asks for
+// active listings, which the plain unauthenticated batch endpoint shows
+// fine, but GET /api/admin/shop-listings also asks for inactive/draft
+// ones, and confirmed directly against the real API: the unauthenticated
+// batch endpoint doesn't 401 for those, it just silently drops them from
+// `results` with no error at all -- so passing accessToken there is what
+// keeps every state's listing actually showing an image once attached.
+async function getListingImages(listingIds, accessToken = null) {
   const imagesByListingId = new Map();
   const chunks = [];
   for (let i = 0; i < listingIds.length; i += PAGE_SIZE) {
@@ -813,7 +820,9 @@ async function getListingImages(listingIds) {
   }
 
   const pages = await mapWithConcurrency(chunks, chunk =>
-    etsyFetch(`/listings/batch?listing_ids=${chunk.join(',')}&includes=Images`)
+    accessToken
+      ? etsyFetchAuthed(`/listings/batch?listing_ids=${chunk.join(',')}&includes=Images`, accessToken)
+      : etsyFetch(`/listings/batch?listing_ids=${chunk.join(',')}&includes=Images`)
   );
 
   for (const page of pages) {
@@ -1229,7 +1238,7 @@ app.get('/api/admin/shop-listings', requireAdmin, async (req, res) => {
     const rawListings = listingsByState.flat();
     rawListings.sort((a, b) => (b.created_timestamp ?? 0) - (a.created_timestamp ?? 0));
 
-    const imagesByListingId = await getListingImages(rawListings.map(l => l.listing_id));
+    const imagesByListingId = await getListingImages(rawListings.map(l => l.listing_id), etsyToken.accessToken);
 
     res.json({
       listings: rawListings.map(listing => ({
