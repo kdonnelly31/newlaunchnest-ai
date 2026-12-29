@@ -24,7 +24,8 @@ import { createMtoStore } from './lib/mtoStore.js';
 import { syncMadeToOrderReceipts } from './lib/etsySync.js';
 import { importAsset } from './lib/assetImporter.js';
 import { SOCIAL_PLATFORMS } from './lib/pageStorySchema.js';
-import { buildPriceLineFact, buildBuyLinkFact, buildAvailabilityFact, applyHomepageCtaOverride } from './lib/listingFacts.js';
+import { buildPriceLineFact, buildBuyLinkFact, buildAvailabilityFact, applyHomepageCtaOverride, buildFaqEntries, buildFaqJsonLd } from './lib/listingFacts.js';
+import { applyExamplePageOverrides } from './lib/examplePage.js';
 import { assembleLandingPage } from './lib/landingPageAssembly.js';
 import { buildSitemapXml, buildPageUrl } from './lib/sitemap.js';
 import { canonicalizeOlderPages } from './lib/duplicateListings.js';
@@ -642,14 +643,25 @@ async function buildLiveLandingPageProps(content, { livePhotos = false, ctaListi
     });
     const liveBuyLinkFact = buildBuyLinkFact(liveListing);
     const liveAvailabilityFact = buildAvailabilityFact(liveListing);
+    // The FAQ's "Is this available now?"/"How much does it cost?" answers
+    // (and its JSON-LD twin) were otherwise frozen at creation time, same
+    // as price_line/buy_link/availability used to be before the swaps
+    // above -- confirmed live, this let a page keep saying "In stock." and
+    // quoting a sale price in its FAQ long after the banner/buttons above
+    // it correctly started saying the listing was gone. Rebuilt from the
+    // exact same live facts, not a second independent check.
+    const liveFaqEntries = content.facts ? buildFaqEntries(content.facts, livePriceLineFact, liveAvailabilityFact) : null;
+    const liveFaqJsonLd = liveFaqEntries?.length ? buildFaqJsonLd(liveFaqEntries) : null;
     pagePlan = {
       ...pagePlan,
       sections: pagePlan.sections.map(s => {
         if (s.type === 'price_line' && livePriceLineFact) return { ...s, priceLineFact: livePriceLineFact };
         if (s.type === 'buy_link' && liveBuyLinkFact) return { ...s, buyLinkFact: liveBuyLinkFact };
         if (s.type === 'availability' && liveAvailabilityFact) return { ...s, availabilityFact: liveAvailabilityFact };
+        if (s.type === 'faq' && liveFaqEntries) return { ...s, entries: liveFaqEntries };
         return s;
       }),
+      faqJsonLd: liveFaqJsonLd ?? pagePlan.faqJsonLd,
       // Every section already references a photo by its "Image N" position
       // id (see liveImagesByPosition above) -- if Etsy currently has a
       // photo in that same position, show that one instead of whichever
@@ -1371,6 +1383,39 @@ app.post('/api/admin/homepage', requireAdmin, async (req, res) => {
     }
     res.status(500).json({ error: err.message });
   }
+});
+
+// Admin-only toggle for the is_example setting (migration 20261228000000) --
+// see lib/examplePage.js and GET /p/:param for how it's used at render time.
+// Updates via the service-role client directly, not the caller's own
+// session: guard_is_example_field (same migration) explicitly lets a
+// null-auth.uid() call (the service role) through unconditionally, treating
+// requireAdmin below as the real gate -- unlike set_homepage, there's no
+// "only one" row constraint here that needs the caller's own identity.
+app.patch('/api/admin/landing-pages/:id/example', requireAdmin, async (req, res) => {
+  if (!supabaseAdmin) {
+    return res.status(503).json({ error: 'Admin features are not configured on the server.' });
+  }
+  const { isExample } = req.body ?? {};
+  if (typeof isExample !== 'boolean') {
+    return res.status(400).json({ error: 'Missing or invalid isExample (must be true or false).' });
+  }
+
+  const { data, error } = await supabaseAdmin
+    .from('landing_pages')
+    .update({ is_example: isExample })
+    .eq('id', req.params.id)
+    .select('id, is_example')
+    .maybeSingle();
+  if (error) {
+    console.error(error);
+    return res.status(500).json({ error: error.message });
+  }
+  if (!data) {
+    return res.status(404).json({ error: 'Landing page not found.' });
+  }
+
+  res.json({ ok: true, isExample: data.is_example });
 });
 
 app.post('/api/admin/mto/sync-now', requireAdmin, async (req, res) => {
@@ -2495,7 +2540,7 @@ app.get('/p/:param', async (req, res) => {
 
     const { data: row, error } = await supabaseAdmin
       .from('landing_pages')
-      .select('content, canonical_url, slug, short_id')
+      .select('content, canonical_url, slug, short_id, is_example')
       .eq('short_id', shortId)
       .maybeSingle();
 
@@ -2513,7 +2558,14 @@ app.get('/p/:param', async (req, res) => {
       return res.redirect(301, `/p/${canonicalSlugId}${queryString}`);
     }
 
-    const { listing, price, originalPrice, pagePlan } = await buildLiveLandingPageProps(row.content);
+    // An example page's Etsy listing is deliberately retired -- skipping
+    // the live check entirely (never calling buildLiveLandingPageProps)
+    // means a later refresh can't bring the "Currently Unavailable" state
+    // back; lib/examplePage.js strips the purchase-related sections/FAQ
+    // entries from the frozen snapshot instead.
+    const { listing, price, originalPrice, pagePlan } = row.is_example
+      ? { ...applyExamplePageOverrides(row.content.pagePlan), listing: row.content.listing }
+      : await buildLiveLandingPageProps(row.content);
 
     res.set('Content-Type', 'text/html').send(renderLandingPageDocument({
       ...row.content,
@@ -2521,6 +2573,7 @@ app.get('/p/:param', async (req, res) => {
       price,
       originalPrice,
       pagePlan,
+      isExample: row.is_example,
       pageUrl: `${req.protocol}://${req.get('host')}/p/${canonicalSlugId}`,
       // Independent of pageUrl above (which reflects whatever host the
       // request actually arrived on -- localhost in dev, a Vercel preview
