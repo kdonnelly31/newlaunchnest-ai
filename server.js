@@ -2138,11 +2138,17 @@ async function createLandingPageForListing({ userId, listing, authHeader }) {
     ...(SELLER_TIMEZONE ? { timezone: SELLER_TIMEZONE } : {}),
   });
 
-  // Best-effort: theme the page with a color pulled from the shop's own
-  // icon/banner/listing photo. Never blocks page creation on failure --
-  // a bad or missing image just keeps the default theme.
+  // Best-effort: theme the page with a color pulled from the listing's own
+  // photo -- a seller with several listings in different colorways/product
+  // lines gets a page themed to THAT product, not every page looking the
+  // same because they share one shop icon (confirmed live: two pages for
+  // different listings under the same shop came out with identical colors
+  // until this was listing-photo-first). Shop icon/banner is only a
+  // fallback for the rare case a listing has literally no photos at all.
+  // Never blocks page creation on failure -- a bad or missing image just
+  // keeps the default theme.
   let colors = null;
-  const brandImageUrl = listing.shop?.icon_url_fullxfull || listing.shop?.image_url_760x100 || listing.images?.[0]?.url_fullxfull;
+  const brandImageUrl = listing.images?.[0]?.url_fullxfull || listing.shop?.icon_url_fullxfull || listing.shop?.image_url_760x100;
   if (brandImageUrl) {
     try {
       colors = await extractAccentColor(brandImageUrl);
@@ -2346,10 +2352,11 @@ app.post('/api/landing-pages/:id/regenerate-photos', requireApproved, async (req
       ...(SELLER_TIMEZONE ? { timezone: SELLER_TIMEZONE } : {}),
     });
 
-    // Best-effort, same as page creation -- never blocks on a bad/missing
-    // image, just keeps whichever theme color the homepage already had.
+    // Best-effort, same listing-photo-first priority as page creation --
+    // never blocks on a bad/missing image, just keeps whichever theme
+    // color the homepage already had.
     let colors = row.content.colors ?? null;
-    const brandImageUrl = listing.shop?.icon_url_fullxfull || listing.shop?.image_url_760x100 || listing.images?.[0]?.url_fullxfull;
+    const brandImageUrl = listing.images?.[0]?.url_fullxfull || listing.shop?.icon_url_fullxfull || listing.shop?.image_url_760x100;
     if (brandImageUrl) {
       try {
         colors = await extractAccentColor(brandImageUrl);
