@@ -24,7 +24,7 @@ import { createMtoStore } from './lib/mtoStore.js';
 import { syncMadeToOrderReceipts } from './lib/etsySync.js';
 import { importAsset } from './lib/assetImporter.js';
 import { SOCIAL_PLATFORMS } from './lib/pageStorySchema.js';
-import { buildPriceLineFact, buildBuyLinkFact, buildAvailabilityFact, applyHomepageCtaOverride, buildFaqEntries, buildFaqJsonLd } from './lib/listingFacts.js';
+import { buildPriceLineFact, buildBuyLinkFact, buildAvailabilityFact, applyHomepageCtaOverride, buildFaqEntries, buildFaqJsonLd, resolveBuyerFacingPrice } from './lib/listingFacts.js';
 import { applyExamplePageOverrides } from './lib/examplePage.js';
 import { assembleLandingPage } from './lib/landingPageAssembly.js';
 import { buildSitemapXml, buildPageUrl } from './lib/sitemap.js';
@@ -421,15 +421,19 @@ async function etsyFetch(path, attempt = 0) {
 // The plain /listings/{id} endpoint's `price` field is, per Etsy's own docs,
 // "the minimum possible price" -- it never reflects an active sale. The real
 // buyer-facing price (with discount info) only exists via includes=BuyerPrice
-// on the batch listings endpoint, which needs a buyer_country to compute --
-// US is a reasonable fixed choice since the discount itself (seller-set,
-// percentage or fixed amount) is the same regardless of country; only
-// shipping cost baked into buyer_price would vary, and that's not displayed
-// here. Returns null (not an error) on any failure so callers fall back to
-// the regular price instead of breaking the page over a sale badge.
+// on the batch listings endpoint. buyer_country is kept for its own purpose
+// (VAT/shipping-inclusive buyer-facing calculations) -- US is a reasonable
+// fixed choice there, since the discount itself (seller-set, percentage or
+// fixed amount) is the same regardless of country. currency=USD is the part
+// that actually matters for display: confirmed directly against the real
+// API that buyer_country alone does NOT convert currency -- without this, a
+// shop priced in anything other than USD had its price shown with a "$"
+// prefix on the actual foreign-currency number. Returns null (not an error)
+// on any failure so callers fall back to the regular price instead of
+// breaking the page over a sale badge.
 async function getBuyerPrice(listingId) {
   try {
-    const data = await etsyFetch(`/listings/batch?listing_ids=${listingId}&includes=BuyerPrice&buyer_country=US`);
+    const data = await etsyFetch(`/listings/batch?listing_ids=${listingId}&includes=BuyerPrice&buyer_country=US&currency=USD`);
     return data.results?.[0]?.buyer_price ?? null;
   } catch (err) {
     console.error('Buyer price lookup failed, using regular price:', err.message);
@@ -452,7 +456,7 @@ async function getBuyerPrices(listingIds) {
     }
 
     const pages = await mapWithConcurrency(chunks, chunk =>
-      etsyFetch(`/listings/batch?listing_ids=${chunk.join(',')}&includes=BuyerPrice&buyer_country=US`)
+      etsyFetch(`/listings/batch?listing_ids=${chunk.join(',')}&includes=BuyerPrice&buyer_country=US&currency=USD`)
     );
 
     for (const page of pages) {
@@ -506,10 +510,6 @@ async function getListingInventory(listingId) {
   }
 }
 
-function moneyToDecimal(money) {
-  return (Number(money.amount) / Number(money.divisor)).toFixed(2);
-}
-
 // A landing page's `content` is a snapshot taken at creation time -- title,
 // description, and photos deliberately stay frozen so a page doesn't shift
 // under a link someone's already shared. But price/quantity/availability are
@@ -517,7 +517,11 @@ function moneyToDecimal(money) {
 // rate-limited or momentarily-down Etsy API just falls back to the stored
 // snapshot instead of breaking the page for a real shopper.
 async function refreshListingAvailability(listing, storedPrice, { includeImages = false } = {}) {
-  const unchanged = { listing: { ...listing, availability: { isAvailable: true, reason: null } }, price: storedPrice, originalPrice: null, saleEndsAt: null, images: null };
+  const unchanged = {
+    listing: { ...listing, availability: { isAvailable: true, reason: null } },
+    price: storedPrice, originalPrice: null, saleEndsAt: null, images: null,
+    currencyCode: listing?.price?.currency_code ?? null,
+  };
   if (!listing?.listing_id) return unchanged;
 
   try {
@@ -530,26 +534,38 @@ async function refreshListingAvailability(listing, storedPrice, { includeImages 
     const isSoldOut = live.quantity === 0;
     const isAvailable = live.state === 'active' && !isSoldOut;
     const reason = isAvailable ? null : (isSoldOut ? 'sold_out' : 'deactivated');
-    const regularPrice = live.price ? moneyToDecimal(live.price) : storedPrice;
 
     // Only worth the extra API call for a listing a shopper could actually
     // buy -- a sold-out/deactivated listing's sale status doesn't matter.
     const buyerPrice = isAvailable ? await getBuyerPrice(listing.listing_id) : null;
-    const onSale = buyerPrice?.has_discount && buyerPrice.discounted_price;
-    const livePrice = onSale ? moneyToDecimal(buyerPrice.discounted_price) : regularPrice;
+    // resolveBuyerFacingPrice's own `listing.price` fallback only kicks in
+    // when buyerPrice is missing entirely -- live.price ?? listing.price
+    // here is that same fallback chain this function already had (prefer
+    // the freshly-fetched price over the frozen snapshot).
+    const resolved = resolveBuyerFacingPrice({ price: live.price ?? listing.price }, buyerPrice);
 
     return {
       listing: {
         ...listing,
         quantity: live.quantity ?? listing.quantity,
-        price: live.price ?? listing.price,
+        // regularMoney, not live.price -- when buyerPrice succeeded this is
+        // the USD-converted regular price (see resolveBuyerFacingPrice);
+        // live.price is never converted, so keeping that here would leave
+        // every other reader of listing.price (the hero price tag, the shop
+        // picker, etc.) showing the shop's native currency with a "$" sign
+        // in front of it.
+        price: resolved.regularMoney,
         availability: { isAvailable, reason },
       },
-      price: livePrice,
+      // Only resolved.price is null when BOTH buyerPrice and live.price are
+      // missing -- the storedPrice fallback below is for that total-failure
+      // case only, same as the original `live.price ? ... : storedPrice`.
+      price: resolved.price ?? storedPrice,
       // Only set when there's an active sale, so the template can show it
       // struck through next to the sale price -- null the rest of the time.
-      originalPrice: onSale ? regularPrice : null,
-      saleEndsAt: onSale ? buyerPrice.discount_end_epoch ?? null : null,
+      originalPrice: resolved.originalPrice,
+      saleEndsAt: resolved.saleEndsAt,
+      currencyCode: resolved.currencyCode,
       // Etsy's current photos for this listing, in their current order --
       // null (meaning "keep the frozen snapshot's photos") if the lookup
       // below never ran or this listing somehow has none. Only consumed by
@@ -563,7 +579,11 @@ async function refreshListingAvailability(listing, storedPrice, { includeImages 
     // outage) is transient, so it falls back to the stored snapshot rather
     // than telling a shopper an available listing is gone.
     if (String(err.message).startsWith('Etsy API 404')) {
-      return { listing: { ...listing, availability: { isAvailable: false, reason: 'deactivated' } }, price: storedPrice, originalPrice: null, saleEndsAt: null, images: null };
+      return {
+        listing: { ...listing, availability: { isAvailable: false, reason: 'deactivated' } },
+        price: storedPrice, originalPrice: null, saleEndsAt: null, images: null,
+        currencyCode: listing?.price?.currency_code ?? null,
+      };
     }
     console.error('Live availability check failed, using stored snapshot:', err.message);
     return unchanged;
@@ -850,23 +870,18 @@ async function getListingImages(listingIds, accessToken = null) {
 }
 
 function formatListing(listing, imagesByListingId, buyerPriceByListingId) {
-  const regularPrice = listing.price
-    ? (Number(listing.price.amount) / Number(listing.price.divisor)).toFixed(2)
-    : null;
-
-  // Same discount check as the landing-page creation route (getBuyerPrice)
-  // -- without it, this showed the regular price even when Etsy reports an
-  // active sale on the listing.
+  // Same resolveBuyerFacingPrice used everywhere else a buyer-facing price
+  // is shown (see its own comment in lib/listingFacts.js) -- without it,
+  // this showed listing.price even when Etsy reports an active sale, and
+  // always in the listing's own currency rather than USD.
   const buyerPrice = buyerPriceByListingId.get(listing.listing_id);
-  const price = buyerPrice?.has_discount && buyerPrice.discounted_price
-    ? moneyToDecimal(buyerPrice.discounted_price)
-    : regularPrice;
+  const resolved = resolveBuyerFacingPrice(listing, buyerPrice);
 
   return {
     id: listing.listing_id,
     title: listing.title,
-    price,
-    currency: listing.price?.currency_code ?? '',
+    price: resolved.price,
+    currency: resolved.currencyCode ?? '',
     quantity: listing.quantity,
     url: listing.url,
     image: imagesByListingId.get(listing.listing_id) ?? null,
@@ -2099,20 +2114,10 @@ async function createLandingPageForListing({ userId, listing, authHeader }) {
     // This stored price is just the fallback used if a later live view's
     // Etsy call fails (see refreshListingAvailability, which always runs
     // on an actual page view) -- still worth getting right at creation
-    // time so that fallback reflects an active sale too, not just the
-    // regular price.
-    const price = buyerPrice?.has_discount && buyerPrice.discounted_price
-      ? moneyToDecimal(buyerPrice.discounted_price)
-      : listing.price
-        ? moneyToDecimal(listing.price)
-        : null;
-    const originalPrice = buyerPrice?.has_discount && buyerPrice.discounted_price && listing.price
-      ? moneyToDecimal(listing.price)
-      : null;
-    // Only meaningful alongside an actual discount -- buildPriceLineFact
-    // ignores this unless originalPrice is also set.
-    const saleEndsAt = buyerPrice?.has_discount ? buyerPrice.discount_end_epoch ?? null : null;
-    return { price, originalPrice, saleEndsAt };
+    // time so that fallback reflects an active sale (and USD, not the
+    // shop's own currency) too, not just the regular price.
+    const { price, originalPrice, saleEndsAt, currencyCode } = resolveBuyerFacingPrice(listing, buyerPrice);
+    return { price, originalPrice, saleEndsAt, currencyCode };
   });
 
   // Shipping/returns/variation facts -- each independently best-effort,
@@ -2321,16 +2326,8 @@ app.post('/api/landing-pages/:id/regenerate-photos', requireApproved, async (req
     // that route's comment for why these are kicked off before the AI call
     // rather than awaited first.
     const priceInfoPromise = getBuyerPrice(listing.listing_id).then(buyerPrice => {
-      const price = buyerPrice?.has_discount && buyerPrice.discounted_price
-        ? moneyToDecimal(buyerPrice.discounted_price)
-        : listing.price
-          ? moneyToDecimal(listing.price)
-          : null;
-      const originalPrice = buyerPrice?.has_discount && buyerPrice.discounted_price && listing.price
-        ? moneyToDecimal(listing.price)
-        : null;
-      const saleEndsAt = buyerPrice?.has_discount ? buyerPrice.discount_end_epoch ?? null : null;
-      return { price, originalPrice, saleEndsAt };
+      const { price, originalPrice, saleEndsAt, currencyCode } = resolveBuyerFacingPrice(listing, buyerPrice);
+      return { price, originalPrice, saleEndsAt, currencyCode };
     });
 
     const shopId = listing.shop?.shop_id;
